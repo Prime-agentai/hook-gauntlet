@@ -29,9 +29,11 @@ things a hand test never does:
 
 Plus `gauntlet test` (TOML expectations for CI, JUnit output) and `gauntlet check` (one call, every hook, every decision).
 
-Every regex guard we have run it on so far, including two widely used open-source ones, was
-bypassed by at least one meaning-preserving rewrite. Our own "hardened" example guard had two
-real bugs that fuzz found and a hand test had not.
+On our own regex-based guard, `fuzz` found 22 bypasses across 61 mutants of five seeds (`\git push ...`,
+`bash -c '...'`, a variable holding the program name), and `replay` over 2,120 real tool calls
+denied 69, including prose that merely mentions a protected file. Numbers, commands and caveats:
+[`docs/real-world.md`](docs/real-world.md). Our own "hardened" example guard had two real bugs that
+fuzz found and a hand test had not.
 
 ## Quickstart (30 seconds, no API key, no Claude Code needed)
 
@@ -169,7 +171,7 @@ and commit. Then `gauntlet replay --corpus calls.jsonl --fail-if-blocks` becomes
 "none of these known-good calls may be blocked". Credential-like strings (API keys, GitHub tokens,
 `password=...`) are masked in output unless you pass `--no-redact`.
 
-On our own real history (320 distinct calls), replay showed that heredoc bodies, such as a Python
+On our own real history (320 distinct calls at the time, 2,120 in [`docs/real-world.md`](docs/real-world.md)), replay showed that heredoc bodies, such as a Python
 script piped into `python3 -`, were the single biggest false-positive source, for our guard and for
 others. The hardened example guard now treats a heredoc body as data, unless the body is fed to a shell.
 

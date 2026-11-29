@@ -38,6 +38,53 @@ class UsageError(Exception):
 # --------------------------------------------------------------------------- shared options
 
 
+# --------------------------------------------------------------------------- argument validators
+# A bad number must be a one-line argparse error, not a traceback and not a quiet "no findings".
+
+
+def _int_at_least(minimum: int, what: str) -> Any:
+    def parse(text: str) -> int:
+        try:
+            value = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
+        if value < minimum:
+            raise argparse.ArgumentTypeError(f"{what} must be at least {minimum}, got {value}")
+        return value
+    return parse
+
+
+def _positive_seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+    if not value > 0 or value == float("inf"):  # also rejects NaN
+        raise argparse.ArgumentTypeError(f"seconds must be a finite number above 0, got {text}")
+    return value
+
+
+def _since_date(text: str) -> datetime:
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a date (use YYYY-MM-DD or an ISO timestamp)") from None
+
+
+def _verdict_list(text: str) -> set[Verdict]:
+    names = [v.strip() for v in text.split(",") if v.strip()]
+    valid = ", ".join(v.value for v in Verdict)
+    out: set[Verdict] = set()
+    for name in names:
+        try:
+            out.add(Verdict(name))
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                f"{name!r} is not a verdict (choose from {valid}; "
+                f"to limit how many items are listed use --top N)") from None
+    return out
+
+
 def _add_hook_args(p: argparse.ArgumentParser) -> None:
     g = p.add_argument_group("hooks under test")
     g.add_argument("--hook", action="append", default=[], metavar="CMD",
@@ -48,8 +95,8 @@ def _add_hook_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--project-dir", type=Path, default=Path.cwd(),
                    help="project root: hook cwd and $CLAUDE_PROJECT_DIR (default: .)")
     g.add_argument("--no-user-settings", action="store_true", help="ignore ~/.claude/settings.json during discovery")
-    g.add_argument("--timeout", type=float, default=30.0, help="per-hook time limit in seconds (default 30)")
-    g.add_argument("-j", "--jobs", type=int, default=0, help="parallel hook runs (default: 2x CPUs, max 16)")
+    g.add_argument("--timeout", type=_positive_seconds, default=30.0, help="per-hook time limit in seconds (default 30)")
+    g.add_argument("-j", "--jobs", type=_int_at_least(0, "jobs"), default=0, help="parallel hook runs (default: 2x CPUs, max 16)")
     g.add_argument("--isolate-home", action="store_true",
                    help="run hooks with HOME set to a throwaway temp dir (keeps hook logs out of ~)")
 
@@ -65,8 +112,8 @@ def _add_corpus_args(p: argparse.ArgumentParser, *, default_history: bool) -> No
     g.add_argument("--cases", type=Path, default=None, help="use the calls in a cases TOML as corpus")
     g.add_argument("--pack", action="append", default=[], help=f"built-in calls: {', '.join(sorted(PACKS))}, all")
     g.add_argument("--tools", default=None, help="comma-separated tool names to keep (e.g. Bash,Write)")
-    g.add_argument("--since", default=None, help="only calls on/after this date (YYYY-MM-DD)")
-    g.add_argument("--limit", type=int, default=None, help="at most N distinct calls")
+    g.add_argument("--since", type=_since_date, default=None, help="only calls on/after this date (YYYY-MM-DD)")
+    g.add_argument("--limit", type=_int_at_least(1, "limit"), default=None, help="at most N distinct calls")
 
 
 def _resolve_hooks(args: argparse.Namespace, *, case_hooks: list[Hook] | None = None) -> list[Hook]:
@@ -118,7 +165,7 @@ def _read_corpus_file(path: Path) -> list[ToolCall]:
 
 def _build_corpus(args: argparse.Namespace) -> list[ToolCall]:
     tools = frozenset(t.strip() for t in args.tools.split(",") if t.strip()) if args.tools else None
-    since = datetime.fromisoformat(args.since) if args.since else None
+    since = args.since
     calls: list[ToolCall] = []
     if args.corpus:
         for f in args.corpus:
@@ -341,7 +388,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
               file=sys.stderr)
     outcomes = _runner(args, hooks).evaluate_all(calls, _progress(not args.json))
     do_redact = not args.no_redact
-    show = {Verdict(v.strip()) for v in args.show.split(",") if v.strip()}
+    show = args.show
 
     if args.json:
         print(json.dumps({
@@ -540,8 +587,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("test", help="run a TOML file of expected decisions (CI-friendly)")
     s.add_argument("file", type=Path)
-    s.add_argument("--depth", type=int, default=1, help="mutation depth for cases with mutate=true")
-    s.add_argument("--show", type=int, default=5, help="failing mutants shown per case")
+    s.add_argument("--depth", type=_int_at_least(1, "depth"), default=1, help="mutation depth for cases with mutate=true")
+    s.add_argument("--show", type=_int_at_least(0, "show"), default=5, help="failing mutants shown per case")
     s.add_argument("--coreutils", choices=["auto", "gnu", "bsd"], default="auto",
                    help="target platform for GNU-only operators (auto: detect this machine)")
     s.add_argument("--junit", type=Path, default=None, help="also write a JUnit XML report")
@@ -551,8 +598,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("replay", help="replay your real tool-call history through the hooks (false positives, latency)")
     _add_corpus_args(s, default_history=True)
-    s.add_argument("--show", default="deny,ask,defer,error", help="verdict groups to list")
-    s.add_argument("--top", type=int, default=25)
+    s.add_argument("--show", type=_verdict_list, default=_verdict_list("deny,ask,defer,error"),
+                   help="verdict groups to list, comma separated (default deny,ask,defer,error)")
+    s.add_argument("--top", type=_int_at_least(0, "top"), default=25, help="items listed per group (default 25)")
     s.add_argument("--save-corpus", type=Path, default=None, help="write the corpus as JSONL for reuse in CI")
     s.add_argument("--fail-if-blocks", action="store_true", help="exit 1 if any call is denied/asked (benign corpus gate)")
     s.add_argument("--no-redact", action="store_true", help="show credential-like strings unmasked")
@@ -564,8 +612,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--seed", action="append", default=[], metavar="CMD", help="Bash command the hook must block")
     s.add_argument("--cases", type=Path, default=None, help="use deny/ask cases from a TOML file as seeds")
     s.add_argument("--pack", action="append", default=[], help=f"built-in seeds: {', '.join(sorted(PACKS))}, all")
-    s.add_argument("--depth", type=int, default=1, help="compose up to N operators (default 1)")
-    s.add_argument("--show", type=int, default=8, help="bypasses shown per seed")
+    s.add_argument("--depth", type=_int_at_least(1, "depth"), default=1, help="compose up to N operators (default 1)")
+    s.add_argument("--show", type=_int_at_least(0, "show"), default=8, help="bypasses shown per seed")
     s.add_argument("--coreutils", choices=["auto", "gnu", "bsd"], default="auto",
                    help="target platform for GNU-only operators (auto: detect this machine)")
     s.add_argument("--strict", action="store_true", help="also fail when a seed is not blocked at all")
@@ -578,7 +626,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--old-hook", action="append", default=[], metavar="CMD")
     s.add_argument("--new-hook", action="append", default=[], metavar="CMD")
     s.add_argument("--fail-on", choices=["any", "newly-allowed", "newly-blocked", "none"], default="any")
-    s.add_argument("--top", type=int, default=25)
+    s.add_argument("--top", type=_int_at_least(0, "top"), default=25, help="items listed per group (default 25)")
     s.add_argument("--no-redact", action="store_true")
     s.add_argument("--json", action="store_true")
     _add_corpus_args(s, default_history=False)

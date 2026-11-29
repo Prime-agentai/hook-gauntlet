@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.1 (2026-11-29)
+
+Bad arguments are now one-line usage errors that name the problem. Before, some crashed with a
+traceback and some produced a result that looked like a clean bill of health.
+
+- `fuzz --depth 0` (or negative) tried zero mutants and printed "bypasses: 0". `--depth` must now be at least 1, for `fuzz` and `test`.
+- `replay --show 4` crashed with a traceback after the whole replay had run (`--show` is a verdict list in `replay` and a count in `fuzz`). It is validated up front and the error names the valid verdicts.
+- `--timeout 0` or negative made every hook report "timed out"; `--timeout` must be a finite number above 0.
+- `--since garbage` ended in a traceback; it is now a usage error. `--limit` must be at least 1, `--top`/`--show` at least 0, `-j` at least 0.
+- New `docs/real-world.md`: replay of 2,120 real tool calls and a fuzz run against our own public guard, with commands, numbers and what was judged by reading.
+
 ## 0.1.0 (2026-11-16)
 
 First release.
