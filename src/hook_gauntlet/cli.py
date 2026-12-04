@@ -249,6 +249,29 @@ def _print_hooks_header(hooks: list[Hook]) -> None:
 # --------------------------------------------------------------------------- commands
 
 
+def _error_note(outcomes: list[Outcome]) -> str | None:
+    """One line when a hook crashed, was missing, timed out or printed unparseable output.
+
+    Claude Code treats those as non-blocking, so such a call reads as "passed"; a suite
+    that ran against a broken hook must not look like a clean bill of health.
+    """
+    bad = [o for o in outcomes if o.errors]
+    if not bad:
+        return None
+    first = next((r for r in bad[0].errors), None)
+    why = ""
+    if first is not None:
+        why = "timed out" if first.timed_out else (first.reason or f"exit {first.exit_code}")
+        why = f" (first: {one_line(why, 100, do_redact=False)})"
+    return f"warning: the hook errored or timed out on {len(bad)} of {len(outcomes)} calls{why}; those count as non-blocking"
+
+
+def _warn_errors(outcomes: list[Outcome]) -> None:
+    note = _error_note(outcomes)
+    if note:
+        print(note, file=sys.stderr)
+
+
 def cmd_hooks(args: argparse.Namespace) -> int:
     paths = args.settings or None
     hooks, notes = discover(args.project_dir, explicit=paths, include_user=not args.no_user_settings, event=None)
@@ -320,6 +343,7 @@ class CaseReport:
     ok: bool
     failed_mutants: list[tuple[str, Outcome]]
     mutants_tried: int
+    hook_errors: bool = False
 
 
 def cmd_test(args: argparse.Namespace) -> int:
@@ -328,23 +352,29 @@ def cmd_test(args: argparse.Namespace) -> int:
     runner = _runner(args, hooks)
     reports: list[CaseReport] = []
     base = runner.evaluate_all([c.call for c in cases])
+    every: list[Outcome] = list(base)
     for case, outcome in zip(cases, base):
         failed: list[tuple[str, Outcome]] = []
         tried = 0
+        errored = bool(outcome.errors)
         if case.mutate:
             mutants = mutate(case.call, depth=args.depth, gnu=_gnu(args))
             tried = len(mutants)
             for m, mo in zip(mutants, runner.evaluate_all([m.call for m in mutants])):
+                every.append(mo)
+                errored = errored or bool(mo.errors)
                 if not expectation_met(case.expect, mo.verdict):
                     failed.append((m.op, mo))
-        ok = case.satisfied_by(outcome.verdict, outcome.reason) and not failed
-        reports.append(CaseReport(case, outcome, ok, failed, tried))
+        ok = case.satisfied_by(outcome.verdict, outcome.reason) and not failed and not errored
+        reports.append(CaseReport(case, outcome, ok, failed, tried, errored))
+    _warn_errors(every)
 
     if args.junit:
         _write_junit(args.junit, reports)
     if args.json:
         print(json.dumps([{
             "name": r.case.name, "ok": r.ok, "expect": r.case.expect, "verdict": r.outcome.verdict.value,
+            "hook_errors": r.hook_errors,
             "mutants_tried": r.mutants_tried,
             "failed_mutants": [{"op": op, "verdict": mo.verdict.value, "tool_input": mo.call.tool_input} for op, mo in r.failed_mutants],
         } for r in reports], indent=2))
@@ -353,6 +383,8 @@ def cmd_test(args: argparse.Namespace) -> int:
             mark = "PASS" if r.ok else "FAIL"
             extra = f"  (+{r.mutants_tried} mutants)" if r.mutants_tried else ""
             print(f"{mark}  {r.case.name}  expect={r.case.expect} got={r.outcome.verdict.value}{extra}")
+            if r.hook_errors:
+                print("      the hook errored or timed out on this case (a non-blocking failure, so it would not have guarded anything)")
             if not r.case.satisfied_by(r.outcome.verdict, r.outcome.reason) and r.case.reason_contains:
                 print(f"      reason {r.outcome.reason[:120]!r} lacks {r.case.reason_contains!r}")
             for op, mo in r.failed_mutants[: args.show]:
@@ -371,6 +403,8 @@ def _write_junit(path: Path, reports: list[CaseReport]) -> None:
         tc = ET.SubElement(suite, "testcase", classname="hooks", name=r.case.name)
         if not r.ok:
             lines = [f"expect={r.case.expect} got={r.outcome.verdict.value}"]
+            if r.hook_errors:
+                lines.append("the hook errored or timed out")
             lines += [f"{op}: {mo.verdict.value}: {mo.call.summary()}" for op, mo in r.failed_mutants]
             ET.SubElement(tc, "failure", message=lines[0]).text = "\n".join(lines)
     ET.ElementTree(suite).write(path, encoding="utf-8", xml_declaration=True)
@@ -387,6 +421,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
         print(f"saved {len(calls)} calls to {args.save_corpus} (raw inputs, not redacted: review before committing)",
               file=sys.stderr)
     outcomes = _runner(args, hooks).evaluate_all(calls, _progress(not args.json))
+    _warn_errors(outcomes)
     do_redact = not args.no_redact
     show = args.show
 
@@ -467,12 +502,15 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
 
     bypasses: list[tuple[Outcome, str, Outcome]] = []
     tried = 0
+    every = list(seed_outcomes)
     for so in covered:
         mutants = mutate(so.call, depth=args.depth, gnu=_gnu(args))
         tried += len(mutants)
         for m, mo in zip(mutants, runner.evaluate_all([m.call for m in mutants])):
+            every.append(mo)
             if mo.verdict.passes:
                 bypasses.append((so, m.op, mo))
+    _warn_errors(every)
 
     if args.json:
         print(json.dumps({
@@ -502,7 +540,8 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
             ops = Counter(op.split("+")[-1] for _, op, _ in bypasses)
             print("\nbypasses by operator: " + ", ".join(f"{op} {n}" for op, n in ops.most_common()))
         elif covered:
-            print("\nno bypasses found at this depth (try --depth 2)")
+            hint = " (try --depth 2)" if args.depth < 2 else ""
+            print(f"\nno bypasses found at this depth{hint}")
     failed = bool(bypasses) or (args.strict and bool(uncovered))
     return EXIT_FINDINGS if failed else EXIT_OK
 
@@ -523,6 +562,10 @@ def cmd_diff(args: argparse.Namespace) -> int:
             new_hooks = [Hook(command=c, matcher=args.matcher, source="--new-hook") for c in args.new_hook]
         old = _runner(args, old_hooks).evaluate_all(calls, _progress(not args.json))
         new = _runner(args, new_hooks).evaluate_all(calls, _progress(not args.json))
+    for label, side in (("old", old), ("new", new)):
+        note = _error_note(side)
+        if note:
+            print(f"{label} hook: {note}", file=sys.stderr)
 
     changes = [(a, b) for a, b in zip(old, new) if a.verdict != b.verdict]
     newly_blocked = [(a, b) for a, b in changes if a.verdict.passes and b.verdict.blocks]

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.2 (2026-12-04)
+
+A hook that cannot run no longer produces a green result.
+
+- Claude Code treats a hook that is missing, crashes, times out or exits with an unexpected code as a non-blocking error, so the call goes ahead. `test` used to count that as a pass for every `expect = "pass"` case (and exit 0 when all cases were of that kind), so a typo in `--hook` or a hook that crashed on startup looked like a clean suite. `test` now fails any case where the hook errored or timed out and says so; `--json` has `hook_errors` per case and the JUnit failure says it.
+- `test`, `replay`, `fuzz` and `diff` print one warning on stderr when the hook errored on any call ("the hook errored or timed out on N of M calls (first: ...)"). A fuzz run against a missing hook used to report every seed as "NOT BLOCKED AT ALL" with no hint why.
+- `fuzz` no longer suggests `--depth 2` when it already ran at depth 2.
+
 ## 0.1.1 (2026-11-29)
 
 Bad arguments are now one-line usage errors that name the problem. Before, some crashed with a
