@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.3 (2026-12-06)
+
+A hook that Claude Code would never run for any of your cases no longer produces a green result.
+
+- A `matcher` typo (`Bsh`), a matcher that is not a valid regular expression, or an `if` rule that matches nothing means Claude Code never runs the hook, so every `expect = "pass"` case "passed" and `fuzz` said every seed was "NOT BLOCKED AT ALL" with no hint why. `test` now fails when a hook was selected by none of the cases (exit 1, a `FAIL` line, an extra failing JUnit testcase) and `test`, `replay` and `fuzz` print a warning on stderr naming the hook and its matcher ("is not a valid regular expression" when that is the cause).
+- `tests/test_unselected_hook.py`: 6 tests, 5 fail on 0.1.2.
+
 ## 0.1.2 (2026-12-04)
 
 A hook that cannot run no longer produces a green result.

@@ -6,6 +6,7 @@ import argparse
 import atexit
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -272,6 +273,41 @@ def _warn_errors(outcomes: list[Outcome]) -> None:
         print(note, file=sys.stderr)
 
 
+def _unselected(hooks: list[Hook], outcomes: list[Outcome]) -> list[Hook]:
+    """Hooks that Claude Code would not have run for a single call in ``outcomes``.
+
+    Almost always a typo in ``matcher`` (``Bsh``), a matcher that is not a valid regular
+    expression, or an ``if`` rule that matches nothing. Such a hook guards nothing, so every
+    ``expect = "pass"`` case "passes" against it and every seed reads as 'not blocked'.
+    """
+    if not outcomes:
+        return []
+    ran = {id(r.hook) for o in outcomes for r in o.results if not r.skipped}
+    return [h for h in hooks if id(h) not in ran]
+
+
+def _unselected_note(hook: Hook, n_calls: int) -> str:
+    why = f"matcher {hook.matcher!r}" if hook.matcher else "its event/if rule"
+    if hook.matcher and not _valid_matcher(hook.matcher):
+        why += " is not a valid regular expression"
+    return f"warning: {hook.label} was selected by none of the {n_calls} calls ({why}), so it guarded nothing"
+
+
+def _valid_matcher(matcher: str) -> bool:
+    try:
+        re.compile(matcher)
+    except re.error:
+        return False
+    return True
+
+
+def _warn_unselected(hooks: list[Hook], outcomes: list[Outcome]) -> list[Hook]:
+    idle = _unselected(hooks, outcomes)
+    for h in idle:
+        print(_unselected_note(h, len(outcomes)), file=sys.stderr)
+    return idle
+
+
 def cmd_hooks(args: argparse.Namespace) -> int:
     paths = args.settings or None
     hooks, notes = discover(args.project_dir, explicit=paths, include_user=not args.no_user_settings, event=None)
@@ -368,9 +404,10 @@ def cmd_test(args: argparse.Namespace) -> int:
         ok = case.satisfied_by(outcome.verdict, outcome.reason) and not failed and not errored
         reports.append(CaseReport(case, outcome, ok, failed, tried, errored))
     _warn_errors(every)
+    idle = _warn_unselected(hooks, every)
 
     if args.junit:
-        _write_junit(args.junit, reports)
+        _write_junit(args.junit, reports, idle)
     if args.json:
         print(json.dumps([{
             "name": r.case.name, "ok": r.ok, "expect": r.case.expect, "verdict": r.outcome.verdict.value,
@@ -393,12 +430,15 @@ def cmd_test(args: argparse.Namespace) -> int:
                 print(f"      ... {len(r.failed_mutants) - args.show} more")
         n_failed = sum(not r.ok for r in reports)
         print(f"\n{len(reports) - n_failed}/{len(reports)} cases passed")
-    return EXIT_OK if all(r.ok for r in reports) else EXIT_FINDINGS
+        for h in idle:
+            print(f"FAIL  {h.label} was selected by no case (matcher {h.matcher!r}): it guarded nothing")
+    return EXIT_OK if all(r.ok for r in reports) and not idle else EXIT_FINDINGS
 
 
-def _write_junit(path: Path, reports: list[CaseReport]) -> None:
-    suite = ET.Element("testsuite", name="hook-gauntlet", tests=str(len(reports)),
-                       failures=str(sum(not r.ok for r in reports)))
+def _write_junit(path: Path, reports: list[CaseReport], idle: list[Hook] | None = None) -> None:
+    idle = idle or []
+    suite = ET.Element("testsuite", name="hook-gauntlet", tests=str(len(reports) + len(idle)),
+                       failures=str(sum(not r.ok for r in reports) + len(idle)))
     for r in reports:
         tc = ET.SubElement(suite, "testcase", classname="hooks", name=r.case.name)
         if not r.ok:
@@ -407,6 +447,10 @@ def _write_junit(path: Path, reports: list[CaseReport]) -> None:
                 lines.append("the hook errored or timed out")
             lines += [f"{op}: {mo.verdict.value}: {mo.call.summary()}" for op, mo in r.failed_mutants]
             ET.SubElement(tc, "failure", message=lines[0]).text = "\n".join(lines)
+    for h in idle:
+        tc = ET.SubElement(suite, "testcase", classname="hooks", name=f"{h.label} is selected by a case")
+        msg = f"matcher {h.matcher!r} selected no case: the hook guarded nothing"
+        ET.SubElement(tc, "failure", message=msg).text = msg
     ET.ElementTree(suite).write(path, encoding="utf-8", xml_declaration=True)
 
 
@@ -422,6 +466,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
               file=sys.stderr)
     outcomes = _runner(args, hooks).evaluate_all(calls, _progress(not args.json))
     _warn_errors(outcomes)
+    _warn_unselected(hooks, outcomes)
     do_redact = not args.no_redact
     show = args.show
 
@@ -511,6 +556,7 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
             if mo.verdict.passes:
                 bypasses.append((so, m.op, mo))
     _warn_errors(every)
+    _warn_unselected(hooks, seed_outcomes)
 
     if args.json:
         print(json.dumps({

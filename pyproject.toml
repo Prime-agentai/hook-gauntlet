@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hook-gauntlet"
-version = "0.1.2"
+version = "0.1.3"
 description = "Test Claude Code hooks against your real tool-call history, meaning-preserving bypass mutations, and their own previous version."
 readme = "README.md"
 license = { text = "MIT" }
