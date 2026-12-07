@@ -142,7 +142,8 @@ def test_unclosed_fence_runs_to_end_of_file() -> None:
 
 
 def test_other_info_strings_are_not_rules() -> None:
-    assert rules(f"## h\n{TICKS}rules\nwhen: run\n{TICKS}\n{TICKS}scenario\nrule: h\n{TICKS}\n") == []
+    [near] = rules(f"## h\n{TICKS}rules\nwhen: run\n{TICKS}\n{TICKS}scenario\nrule: h\n{TICKS}\n")
+    assert not near.checkable and near.note and "labelled ```rules" in near.note  # reported, never read as a rule
     assert len(rules(f"## h\n{TICKS}rule extra words\nwhen: run\nbad: a\n{TICKS}\n")) == 1
 
 
@@ -218,3 +219,8 @@ def test_shipped_example_file_parses_cleanly() -> None:
                                      "no-dotenv-reads", "no-prod-mcp", "prefer-ripgrep", "tests-before-done"]
     assert all(r.error is None for r in found)
     assert sum(r.checkable for r in found) == 7
+
+
+def test_a_plain_code_fence_is_not_a_near_miss() -> None:
+    text = f"## x\n\n{TICKS}bash\nrules\n{TICKS}\n\n{TICKS}ruler\nx\n{TICKS}\n"
+    assert rules(text) == []

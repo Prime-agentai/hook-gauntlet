@@ -126,8 +126,21 @@ def _closes(line: str, marker: str) -> bool:
     return run >= len(marker) and stripped[run:].strip(" ") == ""
 
 
+_NEAR_MISS = re.compile(r"rules?", re.IGNORECASE)
+
+
 def scan_blocks(text: str) -> list[tuple[int, str, list[str]]]:
     """Every ``rule`` block as (line of the opening fence, nearest heading text, body lines)."""
+    return _scan(text)[0]
+
+
+def _scan(text: str) -> tuple[list[tuple[int, str, list[str]]], list[tuple[int, str]]]:
+    """``scan_blocks`` plus the fences that are labelled like a rule block but are not one.
+
+    ```` ```rules ```` and ```` ```Rule ```` are ordinary code fences to the format, so a rule written
+    that way is never read; the second list (line, info word) lets the caller say so.
+    """
+    near: list[tuple[int, str]] = []
     lines = text.lstrip("﻿").splitlines()
     out: list[tuple[int, str, list[str]]] = []
     i = 0
@@ -157,15 +170,18 @@ def scan_blocks(text: str) -> list[tuple[int, str, list[str]]]:
                 close = lines[j]
                 body.append(close[len(indent):] if close.startswith(indent) else close.lstrip(" "))
                 j += 1
-            if info.split(maxsplit=1)[:1] == ["rule"]:
+            word = info.split(maxsplit=1)[0] if info else ""
+            if word == "rule":
                 out.append((i + 1, heading, body))
+            elif _NEAR_MISS.fullmatch(word):
+                near.append((i + 1, word))
             i = j + 1
             continue
         h = _HEADING.match(line)
         if h:
             heading = _heading_text(h.group(2) or "")
         i += 1
-    return out
+    return out, near
 
 
 def parse_body(body: list[str]) -> dict[str, list[str]]:
@@ -264,7 +280,12 @@ def _rule_from_block(path: Path, line: int, heading: str, body: list[str]) -> Ru
 
 def parse_rules(text: str, path: Path) -> list[Rule]:
     """All rule blocks of one markdown document."""
-    return [_rule_from_block(path, line, heading, body) for line, heading, body in scan_blocks(text)]
+    blocks, near = _scan(text)
+    rules = [_rule_from_block(path, line, heading, body) for line, heading, body in blocks]
+    rules.extend(Rule(id=f"line-{line}", path=path, line=line,
+                      note=f"the fence is labelled ```{word}, not ```rule, so it is not read as a rule block")
+                 for line, word in near)
+    return sorted(rules, key=lambda r: r.line)
 
 
 def guidance_files(paths: Iterable[Path]) -> list[Path]:
@@ -283,13 +304,28 @@ def guidance_files(paths: Iterable[Path]) -> list[Path]:
     return out
 
 
+class UnreadableFileError(Exception):
+    """A file the caller named explicitly could not be read as UTF-8 text."""
+
+
 def load_rules(paths: Iterable[Path]) -> list[Rule]:
-    """Rules from every guidance file under ``paths``; a repeated id is an error on the later one."""
+    """Rules from every guidance file under ``paths``; a repeated id is an error on the later one.
+
+    A file named on the command line that cannot be read raises ``UnreadableFileError`` (a gate that
+    quietly ignores the file it was pointed at reads green). One found by scanning a directory
+    becomes a skipped entry that says so, so a stray non-UTF-8 ``.md`` does not fail the whole run.
+    """
+    paths = list(paths)
+    named = {p for p in paths if p.is_file()}
     rules: list[Rule] = []
     for f in guidance_files(paths):
         try:
             text = f.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+        except (OSError, UnicodeDecodeError) as exc:
+            why = "not valid UTF-8 text" if isinstance(exc, UnicodeDecodeError) else (exc.strerror or str(exc))
+            if f in named:
+                raise UnreadableFileError(f"{f}: cannot read ({why})") from exc
+            rules.append(Rule(id=f"unreadable-{f.name}", path=f, line=1, note=f"file skipped, cannot read it ({why})"))
             continue
         rules.extend(parse_rules(text, f))
     seen: dict[str, Rule] = {}

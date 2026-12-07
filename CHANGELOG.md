@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1 (2026-12-07)
+
+`gauntlet rules` no longer skips input without saying so. Found by probing the command with awkward files.
+
+- A file named on the command line that cannot be read as UTF-8 (wrong encoding, no permission) was dropped silently: with one other good file the run printed PASS and exited 0, and alone it said "no rule blocks found". It is now `error: <file>: cannot read (not valid UTF-8 text)`, exit 2. A file found by scanning a directory is listed as `SKIP unreadable-<name>` with the reason and does not fail the run.
+- A fence labelled ```` ```rules ````, ```` ```Rule ```` or similar is an ordinary code fence to the format, so the rule inside it was never checked and nothing said so while other rules in the file passed. It is now listed as `SKIP` with "the fence is labelled ```rules, not ```rule".
+- 6 new tests (5 fail on 0.2.0, plus one existing test updated to the new behaviour); 180 total.
+
 ## 0.2.0 (2026-12-07)
 
 `gauntlet rules`: your `CLAUDE.md` is the spec, your hook is the implementation.

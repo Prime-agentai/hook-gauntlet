@@ -231,3 +231,40 @@ def test_cross_tool_is_opt_in_and_composes_at_depth_2() -> None:
 def test_operator_names_include_cross_tool() -> None:
     names = operator_names()
     assert "read-via-python" in names and len(names) == len(set(names))
+
+
+# --- inputs that used to be skipped without a word ---------------------------------------------------
+
+
+def test_a_named_file_that_is_not_utf8_is_a_usage_error(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    good = _md(tmp_path, "when: run\nlevel: enforce\nbad: rm -rf /\nok: ls")
+    broken = tmp_path / "latin1.md"
+    broken.write_bytes(b"\xff\xfe## x\n")
+    assert main(["rules", good, str(broken), "--hook", HARDENED, "--project-dir", str(tmp_path)]) == 2
+    assert "latin1.md: cannot read (not valid UTF-8 text)" in capsys.readouterr().err
+
+
+def test_a_scanned_file_that_cannot_be_read_is_skipped_with_a_note(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _md(tmp_path, "when: run\nlevel: enforce\nbad: rm -rf /\nok: ls")
+    (tmp_path / "notes.md").write_bytes(b"\xff\xfe## x\n")
+    code = main(["rules", str(tmp_path), "--hook", HARDENED, "--project-dir", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert "SKIP  unreadable-notes.md" in out
+    assert "file skipped, cannot read it (not valid UTF-8 text)" in out
+    assert "1/1 checked rules hold" in out
+
+
+@pytest.mark.parametrize("label", ["rules", "Rule", "RULES"])
+def test_a_misspelt_fence_label_is_reported_not_ignored(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], label: str) -> None:
+    md = _md(tmp_path, "when: run\nlevel: enforce\nbad: rm -rf /\nok: ls")
+    with open(md, "a", encoding="utf-8") as fh:
+        fh.write(f"\n{TICKS}{label}\nwhen: run\nlevel: enforce\nbad: dd if=/dev/zero of=/dev/sda\n{TICKS}\n")
+    code = main(["rules", md, "--hook", HARDENED, "--project-dir", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert f"the fence is labelled ```{label}, not ```rule" in out
+    assert "1 skipped" in out

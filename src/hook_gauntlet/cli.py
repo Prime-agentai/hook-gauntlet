@@ -27,7 +27,7 @@ from .model import Hook, Outcome, ToolCall, Verdict
 from .mutate import mutate
 from .packs import PACKS, pack_calls
 from .report import SYMBOL, latency_ms, one_line, redact, table, verdict_counts
-from .rules import Rule, example_call, load_rules
+from .rules import Rule, UnreadableFileError, example_call, load_rules
 from .transcripts import DEFAULT_ROOT, CorpusFilter, find_transcripts, load_corpus
 
 EXIT_OK, EXIT_FINDINGS, EXIT_USAGE = 0, 1, 2
@@ -780,7 +780,7 @@ def cmd_rules(args: argparse.Namespace) -> int:
     paths = args.paths or [args.project_dir]
     try:
         rules = load_rules(paths)
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, UnreadableFileError) as exc:
         raise UsageError(str(exc)) from exc
     if not rules:
         raise UsageError(f"no ```rule blocks found in {', '.join(str(p) for p in paths)} "
