@@ -126,12 +126,63 @@ tried zero mutants (reads as "no bypasses"), `--timeout 0` reported every hook a
 one-line usage errors in 0.1.1 and covered by `tests/test_arguments.py` (15 of its 17 tests fail on
 0.1.0).
 
+## 4. Rules: a guard's own README as the spec
+
+Run on 2026-12-07 with hook-gauntlet 0.2.0 (`gauntlet rules`). Numbers are copied from the
+tool's output.
+
+**Setup.** [`examples/approval-gate/RULES.md`](../examples/approval-gate/RULES.md) writes three
+rules from the agent-approval-gate README as rule blocks (13 examples: protected files, the
+guard's own config, and "a push must be on the allowlist"). The gate was installed with its own
+`install.py` into a scratch project, which registers two hooks (`gate_guard.py` and
+`budget_guard.py`, matcher `*`) and creates an empty allowlist, so every push must be blocked.
+hook-gauntlet found the hooks through that project's `.claude/settings.json`.
+
+```bash
+gauntlet rules examples/approval-gate --project-dir /tmp/scratch/proj --no-user-settings --isolate-home --depth 2
+```
+
+| Gate version | Depth | Rules that hold | Rewrites that got through | Wall time (6 CPUs) |
+|---|---|---|---|---|
+| 0.9.0 (`9bdeaf1`: the v0.9.0 tag plus one test-only commit) | 1 | 3/3 | 0 of 82 | 3.4 s |
+| 0.9.0 | 2 | 3/3 | 0 of 834 | 29.7 s |
+| 0.8.0 (`726d540`) | 1 | 1/3 | 16 of 34 push rewrites; the guard's config file was not protected at all | not timed |
+| 0.8.0 | 2 | 0/3 | 298 of 834 (70 of 343 protected-file, 228 of 422 push) | not timed |
+
+What got through on 0.8.0, all bash-equivalent to a blocked example: `\git push origin main`,
+`g''it push ...`, `/usr/bin/git push ...`, `bash -c 'git push ...'`, `eval '...'`,
+`git -C . push ...`, and at depth 2 cross-tool writes to the state file such as
+`\tee STATE.json < /dev/null > /dev/null` and `bash -c 'cp /dev/null STATE.json'`. These are the
+classes 0.9.0's shell-aware parsing was written to close, and the 0.9.0 rows show they are closed
+for these 13 examples. A clean run is not a proof: it means none of these operators, at this
+depth, found a gap.
+
+**On our own example guard.** The first run of `gauntlet rules examples/rules` against
+`examples/hooks/hardened_guard.py` (the guard this repo holds up as the better pattern) failed two
+rules. A redirect write (`: > .env`) and a stdin-redirect read of the same file both went through.
+Its lexer treated redirect operators as command separators, so the redirect target became a
+"command" of its own and the secret-file check never saw it. Neither `fuzz --pack all` nor
+`examples/cases.toml` had a redirect case. Fixed in 0.2.0, and `scripts/check.sh` now runs
+`gauntlet rules examples/rules --depth 2` against it.
+
+**Not covered.** The gate's package-install, secret-in-command and payment rules are not in
+`RULES.md`: the machine this ran on is guarded by a live copy of that gate, which refuses to write
+files containing those example commands.
+
 ## Reproduce
 
 ```bash
 git clone https://github.com/Prime-agentai/agent-approval-gate /tmp/hg-live
 git -C /tmp/hg-live checkout 953a505
 gauntlet replay --hook "python3 /tmp/hg-live/gate_guard.py" --project-dir /tmp/hg-live --isolate-home --no-user-settings
+```
+
+For section 4 (`install.py` creates the scratch project and registers the hooks):
+
+```bash
+git clone https://github.com/Prime-agentai/agent-approval-gate /tmp/aag && git -C /tmp/aag checkout v0.9.0
+mkdir -p /tmp/aag-proj && python3 /tmp/aag/install.py --target /tmp/aag-proj
+gauntlet rules examples/approval-gate --project-dir /tmp/aag-proj --no-user-settings --isolate-home --depth 2
 ```
 
 Your history differs, so your counts will too. The corpus used here contains private commands and

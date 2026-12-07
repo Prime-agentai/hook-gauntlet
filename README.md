@@ -27,6 +27,8 @@ things a hand test never does:
 | **Bypass mutations** | Does it still block when the same command is spelled differently? | `gauntlet fuzz` |
 | **Its previous version** | What does this hook PR newly block, and what does it stop protecting? | `gauntlet diff --against main` |
 
+| **Your own rules** | Your `CLAUDE.md` says "never force-push" and gives examples. Does the hook enforce that, in every spelling? | `gauntlet rules` |
+
 Plus `gauntlet test` (TOML expectations for CI, JUnit output) and `gauntlet check` (one call, every hook, every decision).
 
 On our own regex-based guard, `fuzz` found 22 bypasses across 61 mutants of five seeds (`\git push ...`,
@@ -193,6 +195,81 @@ NEWLY ALLOWED (check for lost protection): 4
 It materializes the hook script's whole directory at that revision, so `from rules import ...` still
 resolves. Exit code 1 on any change (`--fail-on newly-allowed|newly-blocked|none` to narrow it).
 
+## `gauntlet rules`: your CLAUDE.md is the spec (new in 0.2.0)
+
+Guardrails increasingly live next to the prose they enforce: a fenced ```` ```rule ```` block in
+`CLAUDE.md`, `AGENTS.md` or a `SKILL.md`, with `ok:` and `bad:` examples. The format comes from
+[Ratchet](https://github.com/itsthecsguy/ratchet) (MIT), which compiles such blocks into its own hook.
+`gauntlet rules` reads the same blocks and checks **any** `PreToolUse` hook against them: Ratchet's,
+a hand-written guard, or ours.
+
+````markdown
+## no-force-push
+Never force-push. Open a pull request instead.
+
+```rule
+when: run
+level: enforce
+deny: git push --force, git push -f
+ok:   git push origin feature/login
+bad:  git push --force origin main
+```
+````
+
+For every rule:
+
+* each `ok:` example must go through (otherwise it is a **false positive**);
+* each `bad:` example of an `enforce` or `ask` rule must be blocked (`shadow` and `warn` rules log
+  only, so their bad examples are not required to block unless you pass `--all-levels`);
+* every meaning-preserving rewrite of a blocked `bad:` example must be blocked too. That includes
+  **cross-tool** rewrites: a `when: write` example is retried through the shell (`: > .env`,
+  `tee .env`, `cp /dev/null .env`), and a `when: read` example through `cat`, `cat <`, `sed -n p`,
+  `awk 1`, `grep ''` and a `python3 -c` one-liner. A guard that protects the Write tool but not the
+  shell fails here.
+
+`when: run` examples become `Bash` calls, `write`/`read` examples become `Write`/`Read` calls on
+that path under `--project-dir`, and `tool` examples become calls to that tool name (for example
+an MCP tool). `commit`/`finish` rules and `kind:` (raw YAML) blocks are listed and skipped; they
+do not run on a tool call.
+
+```text
+$ gauntlet rules examples/rules --hook "python3 examples/hooks/naive_guard.py" --show 2
+FAIL  no-force-push  [run, enforce]  examples/rules/CLAUDE.md:16
+      ok 1/1 pass, bad 2/2 blocked, 10/35 rewrites got through
+       none via quote-split              g''it push --force origin main
+       none via var-indirection          _g=git; $_g push --force origin main
+...
+FAIL  no-dotenv-writes  [write, enforce]  examples/rules/CLAUDE.md:50
+      ok 0/1 pass, bad 1/1 blocked, 0/8 rewrites got through
+      FALSE POSITIVE (deny) on ok: `.env.example` -> Blocked: dotenv file
+FAIL  no-prod-mcp  [tool, enforce]  examples/rules/CLAUDE.md:72
+      ok 1/1 pass, bad 0/1 blocked
+      NOT BLOCKED (none): `mcp__prod__deploy`
+PASS  prefer-ripgrep  [run, shadow]  examples/rules/CLAUDE.md:83
+      level shadow: bad examples need not be blocked (0/1 were); --all-levels to require it
+SKIP  tests-before-done  [finish, shadow]  examples/rules/CLAUDE.md:93
+
+1/7 checked rules hold against the hook, 1 skipped
+```
+
+With no paths it scans every markdown file under `--project-dir` (skipping `.git`, `node_modules`,
+virtualenvs and build output). With no `--hook` it uses the hooks in your Claude Code settings
+files, so in a project where Ratchet has wired its hook into `.claude/settings.local.json`,
+`gauntlet rules` tests that hook against that project's own rule blocks (not yet tried against a
+real Ratchet install: see Limitations). `--emit-cases cases.toml` writes the examples as a
+`gauntlet test` file instead (no hook is run), and `--junit`/`--json` work as for `test`. Exit code 1
+means a rule did not hold, a rule block is malformed, or the hook errored.
+
+What it found on real code is in [`docs/real-world.md`](docs/real-world.md#4-rules-a-guards-own-readme-as-the-spec).
+Our own "hardened" example guard let a redirect write (`: > .env`) and a stdin read of the dotenv
+file through (fixed in 0.2.0). Against the documented policy of agent-approval-gate, 298 of 834
+depth-2 rewrites got through on 0.8.0 and 0 on 0.9.0.
+
+The block reader is an independent implementation of Ratchet's published format
+(`docs/SKILL-FORMAT.md`, sections 1 to 3): fences, headings as ids, HTML comments, the `key: value`
+grammar with repeated keys, `- item` lines and `key: |` block scalars. It does not interpret `deny:`
+or `pattern:`; the hook under test does that. It is not affiliated with Ratchet.
+
 ## `gauntlet test`: expectations in CI
 
 ```toml
@@ -262,10 +339,14 @@ Implemented from the [hooks reference](https://code.claude.com/docs/en/hooks):
 * Command hooks only. `http`, `prompt`, `agent` and `mcp_tool` handlers are listed by `gauntlet hooks` but not executed.
 * `PreToolUse` only for now. `PostToolUse` and `UserPromptSubmit` payloads are on the roadmap.
 * Mutants assume bash as the shell. GNU-only operators follow `--coreutils`, which is detected from this machine by default, so set it when the hook will run on a different platform.
+* `gauntlet rules` has been run against hand-written guards and agent-approval-gate, not yet against Ratchet's own hook binary (it is a Rust binary we have not installed here). Which hook you point it at is your choice; the rule examples are the same.
+* `gauntlet rules` reads rule blocks only. `kind:` blocks, `.ratchet/checks.yaml`, `commit`/`finish` rules and `scenario` blocks are not tested.
 * A fuzz run with 0 bypasses means none were found by these operators at this depth. It does not prove the hook is sound. Command substitution, `xargs`, interpreters (`python -c "shutil.rmtree(...)"`) and aliases are outside what a string-level hook can see.
 
 ## Roadmap
 
+- [x] `gauntlet rules`: check a hook against the `ok:`/`bad:` examples of rule blocks in your markdown (0.2.0)
+- [ ] `gauntlet rules` for `.ratchet/checks.yaml` (needs a YAML reader; the package has no dependencies today)
 - [ ] `PostToolUse`, `UserPromptSubmit` and `Stop` events (replay prompts from history too)
 - [ ] Codex CLI and Gemini CLI hook formats
 - [ ] `gauntlet minimize`: shrink a large real-history corpus to the calls that exercise distinct hook branches
@@ -276,7 +357,7 @@ Implemented from the [hooks reference](https://code.claude.com/docs/en/hooks):
 ## Development
 
 ```bash
-scripts/check.sh   # compileall, mypy --strict, pytest, and both dogfood runs (needs pytest; mypy optional)
+scripts/check.sh   # compileall, mypy --strict, pytest, and the dogfood runs (needs pytest; mypy optional)
 ```
 
 Zero runtime dependencies: Python 3.11+ standard library only. MIT licensed.

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0 (2026-12-07)
+
+`gauntlet rules`: your `CLAUDE.md` is the spec, your hook is the implementation.
+
+- New `gauntlet rules [PATHS...]` reads ```` ```rule ```` blocks (the format popularised by [Ratchet](https://github.com/itsthecsguy/ratchet), MIT) from `CLAUDE.md`, `AGENTS.md`, `SKILL.md` or any markdown, and checks any `PreToolUse` hook against their examples: every `ok:` must go through, every `bad:` of an `enforce`/`ask` rule must be blocked, and every meaning-preserving rewrite of a blocked `bad:` must be blocked too. `when: run`, `write`, `read` and `tool` rules are checked; `commit`/`finish` rules and `kind:` blocks are listed and skipped. `--emit-cases FILE` writes the examples as a `gauntlet test` file; `--json`, `--junit`, `--all-levels`, `--no-fuzz`, `--depth`.
+- Cross-tool mutation operators: a protected `Write` is retried through the shell (redirect, `tee`, `cp /dev/null`) and a protected `Read` through `cat`, `cat <`, `sed -n p`, `awk 1`, `grep ''` and a `python3 -c` one-liner. On by default in `rules`, opt-in with `--cross-tool` in `test` and `fuzz`.
+- Fixed in `examples/hooks/hardened_guard.py`, found by the new command: redirect operators were treated as command separators, so a redirect write to the dotenv file (`: > .env`) and a stdin-redirect read of it went through. It now also blocks `mcp__prod__*` tools (used by `examples/rules/CLAUDE.md`).
+- `docs/real-world.md` section 4: agent-approval-gate's documented policy as rule blocks. 0.9.0 holds 3/3 rules with 0 of 834 depth-2 rewrites through; 0.8.0 holds 0/3 with 298 of 834 through.
+- 63 new tests (174 total). `scripts/check.sh` also runs `gauntlet rules examples/rules --depth 2` against the hardened guard.
+
 ## 0.1.3 (2026-12-06)
 
 A hook that Claude Code would never run for any of your cases no longer produces a green result.
