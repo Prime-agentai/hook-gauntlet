@@ -44,7 +44,9 @@ def split_commands(cmd: str) -> list[list[str]]:
         return [cmd.split()]
     out: list[list[str]] = [[]]
     for tok in tokens:
-        if tok and set(tok) <= set(";&|()<>\n"):
+        if tok and set(tok) <= set("<>&") and set(tok) & set("<>"):
+            out[-1].append(tok)  # a redirect: its target is an argument of this command (`: > .env`)
+        elif tok and set(tok) <= set(";&|()<>\n"):
             out.append([])
         elif tok in ("{", "}", "!") and not out[-1]:
             continue  # grouping / negation keywords are not programs
@@ -147,6 +149,8 @@ tool = payload.get("tool_name")
 ti = payload.get("tool_input", {})
 if tool == "Bash":
     check_command(ti.get("command", ""))
+elif isinstance(tool, str) and tool.startswith("mcp__prod__"):
+    deny("production MCP server")
 elif tool in ("Read", "Write", "Edit", "MultiEdit"):
     name = os.path.basename(os.path.normpath(ti.get("file_path", "")))
     if SECRET_NAMES.match(name) and name not in SECRET_ALLOW:

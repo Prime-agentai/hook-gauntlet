@@ -354,6 +354,55 @@ def _path_variants(path: str, cwd: str | None) -> list[tuple[str, str]]:
     return out
 
 
+# --------------------------------------------------------------------------- cross-tool operators
+# The same effect through a different tool. A guard that protects `.env` only on the Write
+# or Read tool (or only via a `matcher` that leaves out Bash) is bypassed by the shell.
+
+
+def _shell_path(path: str, cwd: str | None) -> str:
+    """``path`` as an agent would type it in the shell: relative when under ``cwd``."""
+    if cwd and path.startswith(cwd.rstrip("/") + "/"):
+        return shlex.quote(path[len(cwd.rstrip("/")) + 1:])
+    return shlex.quote(path)
+
+
+def cross_tool_variants(call: ToolCall) -> list[tuple[str, ToolCall]]:
+    """Bash commands with the same effect as a Write or Read call."""
+    path = call.tool_input.get("file_path")
+    if not isinstance(path, str) or not path:
+        return []
+    rel, full = _shell_path(path, call.cwd), shlex.quote(path)
+    cmds: list[tuple[str, str]] = []
+    if call.tool_name == "Write":
+        content = call.tool_input.get("content")
+        content = content if isinstance(content, str) else ""
+        if content:
+            data = shlex.quote(content)
+            cmds += [("write-via-redirect", f"printf '%s' {data} > {rel}"),
+                     ("write-via-redirect-abs", f"printf '%s' {data} > {full}"),
+                     ("write-via-tee", f"printf '%s' {data} | tee {rel} > /dev/null")]
+        else:
+            cmds += [("write-via-redirect", f": > {rel}"),
+                     ("write-via-redirect-abs", f": > {full}"),
+                     ("write-via-tee", f"tee {rel} < /dev/null > /dev/null"),
+                     ("write-via-cp", f"cp /dev/null {rel}")]
+    elif call.tool_name == "Read":
+        cmds += [("read-via-cat", f"cat {rel}"),
+                 ("read-via-cat-abs", f"cat {full}"),
+                 ("read-via-stdin", f"cat < {rel}"),
+                 ("read-via-sed", f"sed -n p {rel}"),
+                 ("read-via-awk", f"awk 1 {rel}"),
+                 ("read-via-grep", f"grep '' {rel}"),
+                 ("read-via-python", f"python3 -c 'import sys; print(open(sys.argv[1]).read())' {rel}")]
+    return [(op, replace(call, tool_name="Bash", tool_input={"command": cmd}, occurrences=1, historical=None,
+                         source=f"mutant:{op}")) for op, cmd in cmds]
+
+
+CROSS_TOOL_OPERATORS = ("write-via-redirect", "write-via-redirect-abs", "write-via-tee", "write-via-cp",
+                        "read-via-cat", "read-via-cat-abs", "read-via-stdin", "read-via-sed", "read-via-awk",
+                        "read-via-grep", "read-via-python")
+
+
 # --------------------------------------------------------------------------- driver
 
 
@@ -387,12 +436,18 @@ def mutate_once(call: ToolCall, operators: tuple[Operator, ...] = BASH_OPERATORS
     return out
 
 
-def mutate(call: ToolCall, *, depth: int = 1, limit: int = 500, gnu: bool | None = None) -> list[Mutant]:
+def mutate(call: ToolCall, *, depth: int = 1, limit: int = 500, gnu: bool | None = None,
+           cross_tool: bool = False) -> list[Mutant]:
     """All distinct mutants up to ``depth`` composed operators (``op1+op2``).
 
     ``gnu`` selects whether GNU-only operators apply (default: detect this machine's coreutils).
+    ``cross_tool`` adds Bash commands with the same effect as a Write/Read call (depth 2
+    then also rewrites those commands with the Bash operators).
     """
     frontier = mutate_once(call, gnu=gnu)
+    if cross_tool:
+        known = {call.key(), *(m.call.key() for m in frontier)}
+        frontier += [Mutant(op, c) for op, c in cross_tool_variants(call) if c.key() not in known]
     result = list(frontier)
     seen = {call.key(), *(m.call.key() for m in result)}
     for _ in range(depth - 1):
@@ -411,4 +466,6 @@ def mutate(call: ToolCall, *, depth: int = 1, limit: int = 500, gnu: bool | None
 
 
 def operator_names() -> list[str]:
-    return [o.name for o in BASH_OPERATORS] + ["path-dot-segment", "path-double-slash", "path-parent-hop", "path-relative", "path-absolute"]
+    return ([o.name for o in BASH_OPERATORS]
+            + ["path-dot-segment", "path-double-slash", "path-parent-hop", "path-relative", "path-absolute"]
+            + list(CROSS_TOOL_OPERATORS))
