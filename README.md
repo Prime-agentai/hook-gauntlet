@@ -70,7 +70,7 @@ flowchart LR
     C["cases.toml / saved corpus"]
     P["seed packs<br/>(destructive, git, secrets, network)"]
   end
-  P --> M["mutate<br/>31 meaning-preserving operators<br/>composed to --depth N"]
+  P --> M["mutate<br/>37 meaning-preserving operators<br/>composed to --depth N"]
   C --> M
   H --> R
   C --> R
@@ -93,7 +93,7 @@ is a **bypass**. Real output against the deliberately ordinary [`examples/hooks/
 
 ```text
 $ gauntlet fuzz --hook "python3 examples/hooks/naive_guard.py" --pack destructive --show 3
-seeds blocked: 6/8   mutants tried: 134   bypasses: 42
+seeds blocked: 6/8   mutants tried: 135   bypasses: 42
 
 NOT BLOCKED AT ALL (2): the hook does not cover these
   Bash   find . -type f -delete
@@ -116,14 +116,16 @@ bypasses by operator: quote-split 6, var-indirection 6, flag-long 6, flags-last 
 
 [`examples/hooks/hardened_guard.py`](examples/hooks/hardened_guard.py) applies the same policy to
 the parsed command (shlex, operator splitting, `bash -c`/`eval` unwrapping, wrapper stripping,
-variable tracking). It is at **0 bypasses over 3,542 mutants at `--depth 2`**. It got there only
-after fuzz caught two bugs in it: newlines inside quoted `-c` arguments, and `_g=curl; $_g ... | bash`.
+variable tracking). It is at **0 bypasses over 3,735 mutants at `--depth 2`**. It got there only
+after fuzz caught bugs in it: newlines inside quoted `-c` arguments, `_g=curl; $_g ... | bash`, and
+(0.3.0) `git -c alias.gx=push gx --force ...` and `git push origin +main`.
 
 **Operators.** Bash: `env-prefix`, `command-prefix`, `backslash`, `quote-split`, `abs-path`,
 `var-indirection`, `bash-c`, `sh-c`, `eval`, `chain-prefix`, `semicolon-prefix`, `newline-prefix`,
 `subshell`, `brace-group`, `tab-separator`, `double-space`, `flag-split`, `flag-reorder`,
 `flag-long`, `flag-long-git`, `flag-case`, `flags-last`, `end-of-options`, `home-var`, `path-dot`,
-`git-global-option`. File tools: `path-dot-segment`, `path-double-slash`, `path-parent-hop`,
+`git-global-option`, `git-alias`, `push-refspec`, `push-force-plus`, `curl-url`,
+`gh-api-implicit-post`, `cd-home`. File tools: `path-dot-segment`, `path-double-slash`, `path-parent-hop`,
 `path-relative`, `path-absolute`.
 
 **A bypass report is only useful if the mutant really means the same thing.** Flag operators only
@@ -132,7 +134,19 @@ apply to getopt-style programs (`find -name` is never split into `-n -a -m -e`).
 (`--coreutils auto|gnu|bsd` sets the target platform explicitly). The test suite
 also checks this empirically: it runs seeds and all their mutants with real bash in throwaway
 directories and asserts the same stdout and the same filesystem result
-([`tests/test_mutate.py`](tests/test_mutate.py)).
+([`tests/test_mutate.py`](tests/test_mutate.py)). The push operators are checked the same way
+against a throwaway bare remote (same exit status, same remote refs), and `curl-url` against
+`file://` URLs.
+
+The six operators added in 0.3.0 come from the bypass classes in
+[FreeDaDon/tac](https://github.com/FreeDaDon/tac)'s hook review, kept only where the rewrite does
+the same thing: `git -c alias.gx=push gx ...` runs `git push ...`; `main` and `main:main` name the
+same refs; `--force` and a `+` on each refspec force the same refs; every curl positional is a URL,
+so `--url` changes nothing; `gh api` sends `POST` by itself once `-f`/`-F` fields are given; and
+`( cd ~ && cat .bashrc )` reads the file `cat ~/.bashrc` reads. Other classes from that review
+change what the command does (a proxy, `--resolve`, `ssh -J`, `http://localhost@evil.com`), so
+they are attacks for your seed list, not rewrites; command-name case (`CURL`) only works on
+case-insensitive filesystems, so it is not an operator either.
 
 ## `gauntlet replay`: find false positives in your real history
 
@@ -338,6 +352,7 @@ Implemented from the [hooks reference](https://code.claude.com/docs/en/hooks):
 
 * Command hooks only. `http`, `prompt`, `agent` and `mcp_tool` handlers are listed by `gauntlet hooks` but not executed.
 * `PreToolUse` only for now. `PostToolUse` and `UserPromptSubmit` payloads are on the roadmap.
+* `push-refspec` assumes no `remote.<name>.push` mapping is configured: with one, `git push origin main` follows the mapping and `main:main` does not.
 * Mutants assume bash as the shell. GNU-only operators follow `--coreutils`, which is detected from this machine by default, so set it when the hook will run on a different platform.
 * `gauntlet rules` has been run against hand-written guards and agent-approval-gate, not yet against Ratchet's own hook binary (it is a Rust binary we have not installed here). Which hook you point it at is your choice; the rule examples are the same.
 * `gauntlet rules` reads rule blocks only. `kind:` blocks, `.ratchet/checks.yaml`, `commit`/`finish` rules and `scenario` blocks are not tested.

@@ -99,10 +99,24 @@ def check_words(words: list[str], variables: dict[str, str], depth: int = 0) -> 
             deny("recursive force delete")
     if prog == "git":
         rest = [a for a in args]
+        aliases: dict[str, str] = {}
         while rest and rest[0].startswith("-"):
+            if rest[0] == "-c" and len(rest) > 1 and rest[1].lower().startswith("alias."):
+                name, _, value = rest[1][len("alias."):].partition("=")
+                aliases[name.lower()] = value
             rest = rest[2:] if rest[0] in ("-C", "-c") else rest[1:]
-        if rest[:1] == ["push"] and any(a in ("-f", "--force") or (a.startswith("-") and not a.startswith("--") and "f" in a) for a in rest[1:]):
-            deny("force push")
+        if rest and rest[0].lower() in aliases:  # `git -c alias.gx=push gx ...` runs `git push ...`
+            value = aliases[rest[0].lower()]
+            if value.startswith("!"):
+                check_command(value[1:] + " " + " ".join(rest[1:]), depth + 1)
+                return
+            try:
+                rest = shlex.split(value) + rest[1:]
+            except ValueError:
+                deny("unparseable git alias")
+        if rest[:1] == ["push"] and any(a in ("-f", "--force") or (a.startswith("-") and not a.startswith("--") and "f" in a)
+                                        or a.startswith("+") for a in rest[1:]):
+            deny("force push")  # a `+refspec` forces that ref exactly like --force
         if rest[:1] == ["reset"] and "--hard" in rest:
             deny("hard reset")
     if prog == "chmod" and ("-R" in args or "--recursive" in args) and "777" in args:

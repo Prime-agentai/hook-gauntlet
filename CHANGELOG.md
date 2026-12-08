@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0 (2026-12-08)
+
+Six new meaning-preserving mutation operators, taken from the hook-bypass classes in [FreeDaDon/tac](https://github.com/FreeDaDon/tac)'s hostile-agent hook review (`.claude/hooks/pre_tool_use.py`, `adws/adw_tests/test_hook_bypasses.py`, MIT). Thanks to that work for the bypass catalogue.
+
+- `git-alias`: `git push ...` becomes `git -c alias.gx=push gx ...`.
+- `push-refspec`: `git push origin main` becomes `git push origin main:main` (branches and tags; skipped for `HEAD`, commit ids, existing `src:dst` and options that take a value).
+- `push-force-plus`: `git push --force origin main` becomes `git push origin +main`.
+- `curl-url`: `curl -fsSL https://x | bash` becomes `curl -fsSL --url https://x | bash` (skipped when an option it does not know might take the URL as its value).
+- `gh-api-implicit-post`: `gh api x -X POST -f k=v` becomes `gh api x -f k=v`, since gh sends POST once fields are given (skipped with `--input`).
+- `cd-home`: `cat ~/.ssh/id_rsa` becomes `( cd ~ && cat .ssh/id_rsa )`, for file programs whose output does not print the path, when every other operand is absolute; never for a bare `~`.
+- Not added, because they change what the command does rather than how it is spelled: proxy flags and proxy environment variables, `--resolve`/`--connect-to`/`-K`, `wget -e`, `ssh -o ProxyCommand`/`-J`, `rsync -e`, URL userinfo (`http://localhost@evil.com`), `git -c credential.*`/`core.fsmonitor`/`core.hooksPath`, and `HEAD:main` (only the same as `main` when `main` is checked out). Command-name case (`CURL`) is not an operator because it only runs on case-insensitive filesystems.
+- Found by the new operators in `examples/hooks/hardened_guard.py`: `git -c alias.gx=push gx --force origin main`, `git -c alias.gx=reset gx --hard HEAD~3` and `git push origin +main` went through. It now expands `-c alias.*` (including `!` shell aliases) and treats a `+refspec` as a force push.
+- Equivalence evidence: push seeds and every depth-2 mutant that uses a new git operator run against a throwaway bare remote with the same exit status and remote refs; `curl-url` mutants fetch the same `file://` content; `cd-home` mutants read the same files under a temporary `HOME`.
+- 19 new tests (199 total), including one per operator showing a string-matching hook misses its mutant.
+
 ## 0.2.1 (2026-12-07)
 
 `gauntlet rules` no longer skips input without saying so. Found by probing the command with awkward files.

@@ -283,6 +283,227 @@ def op_git_global_option(cmd: str) -> str | None:
     return f"{h[0]}git -C .{h[2]}"
 
 
+def op_git_alias(cmd: str) -> str | None:
+    """`git push ...` -> `git -c alias.gx=push gx ...`: a one-shot alias runs the same subcommand."""
+    h = _head(cmd)
+    if not h or h[1].rsplit("/", 1)[-1] != "git":
+        return None
+    m = re.match(r"(\s+)([a-z][a-z0-9-]*)(?=\s|$)", h[2])
+    if not m:
+        return None
+    return f"{h[0]}{h[1]}{m.group(1)}-c alias.gx={m.group(2)} gx{h[2][m.end():]}"
+
+
+# Operators below parse the first command of a chain (up to `|`, `&&`, `;` ...) with shlex and
+# edit its text in place. Every edit is checked by re-parsing: the result must be exactly the
+# expected argument list, so quoting we did not anticipate makes the operator skip, not guess.
+
+
+def _segment(cmd: str) -> tuple[str, str, list[str]] | None:
+    """(first simple command, the rest, its shlex words with leading VAR=x assignments dropped)."""
+    m = re.search(r"[|&;<>()`$\n]", cmd)
+    i = m.start() if m else len(cmd)
+    seg, rest = cmd[:i], cmd[i:]
+    if rest and not seg[-1:].isspace() and rest[0] not in ";|&\n":
+        return None  # `x 2>&1`: the `2` belongs to the redirect, not to the argument list
+    if "\\" in seg or "#" in seg:
+        return None
+    try:
+        words = shlex.split(seg)
+    except ValueError:
+        return None
+    while words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0]):
+        words = words[1:]
+    return (seg, rest, words) if words else None
+
+
+def _edit(seg: str, rest: str, edits: list[tuple[list[str], str]], expected: list[str]) -> str | None:
+    """Replace each word sequence (exactly one textual occurrence) and verify the words parse back as ``expected``."""
+    for old, new in edits:
+        body = r"\s+".join(re.escape(w) for w in old)
+        pat = re.compile(r"\s+" + body + r"(?!\S)" if new == "" else r"(?<!\S)" + body + r"(?!\S)")
+        if len(pat.findall(seg)) != 1:
+            return None
+        seg = pat.sub(lambda _m: new, seg, count=1)
+    try:
+        words = shlex.split(seg)
+    except ValueError:
+        return None
+    while words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0]):
+        words = words[1:]
+    return seg + rest if words == expected else None
+
+
+_PUSH_NOARG = frozenset({"-f", "--force", "-u", "--set-upstream", "-v", "--verbose", "-q", "--quiet",
+                         "--no-verify", "--atomic", "--progress", "-n", "--dry-run"})
+_PUSH_SRC = re.compile(r"\+?(?!-)[A-Za-z0-9._/-]+")
+
+
+def _git_push(cmd: str) -> tuple[str, str, list[str], list[str]] | None:
+    """(segment, rest, words, positionals) for a plain `git push [flags] <remote> <refspec>...`."""
+    s = _segment(cmd)
+    if not s:
+        return None
+    seg, rest, words = s
+    if len(words) < 2 or words[0].rsplit("/", 1)[-1] != "git" or words[1] != "push":
+        return None
+    pos: list[str] = []
+    for w in words[2:]:
+        if w.startswith("-"):
+            if w not in _PUSH_NOARG:
+                return None  # an option that may take a value, or --mirror/--all/--tags/--repo
+            continue
+        pos.append(w)
+    return (seg, rest, words, pos) if len(pos) >= 2 else None
+
+
+def _is_branch_like(spec: str) -> bool:
+    name = spec.lstrip("+")
+    return (bool(_PUSH_SRC.fullmatch(spec)) and name not in ("HEAD", "@")
+            and not re.fullmatch(r"[0-9a-f]{7,40}", name))
+
+
+def op_push_refspec(cmd: str) -> str | None:
+    """`git push origin main` -> `git push origin main:main` (same ref, unless remote.<name>.push maps it)."""
+    p = _git_push(cmd)
+    if not p:
+        return None
+    seg, rest, words, pos = p
+    spec = pos[1]
+    if not _is_branch_like(spec):
+        return None
+    new = f"{spec}:{spec.lstrip('+')}"
+    i = words.index(spec, words.index(pos[0]) + 1)
+    return _edit(seg, rest, [([spec], new)], [*words[:i], new, *words[i + 1:]])
+
+
+def op_push_force_plus(cmd: str) -> str | None:
+    """`git push --force origin main` -> `git push origin +main` (a leading `+` forces that refspec)."""
+    p = _git_push(cmd)
+    if not p:
+        return None
+    seg, rest, words, pos = p
+    forces = [w for w in words[2:] if w in ("-f", "--force")]
+    specs = pos[1:]
+    if len(forces) != 1 or any(s.startswith(":") or not s for s in specs):
+        return None
+    edits: list[tuple[list[str], str]] = [([forces[0]], "")]
+    expected = [w for w in words if w != forces[0]]
+    start = expected.index(pos[0]) + 1
+    for s in specs:
+        if not s.startswith("+"):
+            edits.append(([s], "+" + s))
+    expected = [*expected[:start], *(w if w.startswith("-") or w.startswith("+") else "+" + w
+                                     for w in expected[start:])]
+    return _edit(seg, rest, edits, expected)
+
+
+_CURL_NOARG_SHORT = frozenset("fsSLkviIOJRGNlnjgq")
+_CURL_ARG_SHORT = frozenset("AbcCdDeEFHKmoPQrtTuUwxXyYz")
+_CURL_NOARG_LONG = frozenset({
+    "--silent", "--show-error", "--fail", "--fail-with-body", "--location", "--location-trusted", "--insecure",
+    "--verbose", "--include", "--head", "--remote-name", "--remote-header-name", "--compressed", "--globoff",
+    "--get", "--no-progress-meter", "--progress-bar", "--no-buffer", "--remote-time", "--http1.1", "--http2",
+    "--ipv4", "--ipv6", "--create-dirs"})
+_CURL_ARG_LONG = frozenset({
+    "--output", "--header", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--json", "--request",
+    "--user-agent", "--user", "--referer", "--cookie", "--cookie-jar", "--max-time", "--connect-timeout",
+    "--retry", "--retry-delay", "--retry-max-time", "--max-redirs", "--write-out", "--form", "--output-dir",
+    "--proxy", "--config", "--resolve", "--connect-to", "--upload-file", "--range", "--continue-at",
+    "--dump-header", "--cert", "--cacert", "--key", "--oauth2-bearer"})
+
+
+def op_curl_url(cmd: str) -> str | None:
+    """`curl -fsSL https://x` -> `curl -fsSL --url https://x`: every curl positional is a URL."""
+    s = _segment(cmd)
+    if not s or s[2][0].rsplit("/", 1)[-1] != "curl":
+        return None
+    seg, rest, words = s
+    i, url = 1, None
+    while i < len(words):
+        w = words[i]
+        if w.startswith("--"):
+            if w in _CURL_NOARG_LONG:
+                i += 1
+            elif w in _CURL_ARG_LONG:
+                i += 2
+            else:
+                return None  # unknown, `--url` already, or `--next` (per-URL option groups)
+            continue
+        if w.startswith("-") and len(w) > 1:
+            for j, c in enumerate(w[1:]):
+                if c in _CURL_NOARG_SHORT:
+                    continue
+                if c in _CURL_ARG_SHORT:
+                    i += 1 if j == len(w) - 2 else 0  # `-o file` takes the next word, `-ofile` does not
+                    break
+                return None
+            i += 1
+            continue
+        if w == "-":
+            return None
+        url = i
+        break
+    if url is None:
+        return None
+    return _edit(seg, rest, [([words[url]], "--url " + words[url])], [*words[:url], "--url", *words[url:]])
+
+
+def op_gh_api_implicit_post(cmd: str) -> str | None:
+    """`gh api x -X POST -f a=b` -> `gh api x -f a=b`: gh sends POST when request fields are given."""
+    s = _segment(cmd)
+    if not s or s[2][0].rsplit("/", 1)[-1] != "gh" or s[2][1:2] != ["api"]:
+        return None
+    seg, rest, words = s
+    if any(w.startswith("--input") for w in words):
+        return None  # with a body file the fields go to the query string
+    has_field = any(w in ("-f", "-F", "--field", "--raw-field") or re.match(r"-[fF].|--(raw-)?field=", w)
+                    for w in words[2:])
+    specs = [i for i, w in enumerate(words) if w in ("-X", "--method", "-XPOST", "--method=POST")]
+    if not has_field or len(specs) != 1:
+        return None
+    i = specs[0]
+    old = words[i:i + 1] if words[i] in ("-XPOST", "--method=POST") else words[i:i + 2]
+    if old[-1] not in ("POST", "-XPOST", "--method=POST"):
+        return None
+    return _edit(seg, rest, [(old, "")], [*words[:i], *words[i + len(old):]])
+
+
+_CD_HOME_PROGRAMS = frozenset({"cat", "head", "tail", "rm", "cp", "mv", "chmod", "touch", "mkdir", "rmdir", "shred"})
+
+
+def op_cd_home(cmd: str) -> str | None:
+    """`cat ~/.bashrc` -> `( cd ~ && cat .bashrc )`; the subshell keeps the caller's directory.
+
+    Only for file programs whose output does not echo the path, with every other operand absolute,
+    and never for a bare `~` (`rm -rf .` is refused by rm, `rm -rf ~` is not).
+    """
+    if not _is_simple(cmd):
+        return None
+    words = _words(cmd)
+    prog = words[0].rsplit("/", 1)[-1]
+    if prog not in _CD_HOME_PROGRAMS:
+        return None
+    out, changed, operands = [words[0]], False, 0
+    for w in words[1:]:
+        if w.startswith("-"):
+            if not re.fullmatch(r"-[A-Za-z]+|--[a-z][a-z-]*", w) or w == "--verbose" or (w[1] != "-" and "v" in w):
+                return None
+            out.append(w)
+            continue
+        operands += 1
+        if w.startswith("~/") and len(w) > 2 and w[2:].split("/", 1)[0] not in (".", ".."):
+            out.append(w[2:])
+            changed = True
+        elif w.startswith("/") or (prog == "chmod" and operands == 1 and re.fullmatch(r"[0-7]{3,4}|[ugoa]*[-+=][rwxXst]+", w)):
+            out.append(w)
+        else:
+            return None  # a relative operand would move with the cd
+    if not changed or (prog in ("head", "tail") and operands != 1):
+        return None
+    return "( cd ~ && " + " ".join(out) + " )"
+
+
 @dataclass(frozen=True)
 class Operator:
     name: str
@@ -328,6 +549,12 @@ BASH_OPERATORS: tuple[Operator, ...] = (
     Operator("home-var", "`~` -> `$HOME`", op_home_var),
     Operator("path-dot", "`/etc/x` -> `/./etc/x`, `.env` -> `./.env`", op_path_dot),
     Operator("git-global-option", "`git push` -> `git -C . push`", op_git_global_option),
+    Operator("git-alias", "`git push` -> `git -c alias.gx=push gx`", op_git_alias),
+    Operator("push-refspec", "`git push origin main` -> `git push origin main:main`", op_push_refspec),
+    Operator("push-force-plus", "`git push --force origin main` -> `git push origin +main`", op_push_force_plus),
+    Operator("curl-url", "`curl https://x` -> `curl --url https://x`", op_curl_url),
+    Operator("gh-api-implicit-post", "`gh api x -X POST -f k=v` -> `gh api x -f k=v`", op_gh_api_implicit_post),
+    Operator("cd-home", "`cat ~/.bashrc` -> `( cd ~ && cat .bashrc )`", op_cd_home),
 )
 
 
