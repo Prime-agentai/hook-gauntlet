@@ -254,6 +254,11 @@ def op_end_of_options(cmd: str) -> str | None:
         return None
     for i, w in enumerate(words[1:], 1):
         if not w.startswith("-"):
+            if any(x.startswith("-") for x in words[i:]):
+                # After `--` a later `-rf` is a file name, not an option: `rm -- x -rf` is not
+                # recursive, so inserting it here would change the meaning (found by fuzzing a
+                # policy after `flags-last`, 0.4.0).
+                return None
             return " ".join([*words[:i], "--", *words[i:]])
     return None
 

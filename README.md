@@ -1,6 +1,7 @@
 # hook-gauntlet
 
-**Your Claude Code safety hooks have false positives and bypasses. Find both before your agent does.**
+**Your agent's safety hooks have false positives and bypasses. Find both before your agent does.**
+Claude Code, Codex CLI, Gemini CLI and Freehand.
 
 [![CI](https://github.com/Prime-agentai/hook-gauntlet/actions/workflows/ci.yml/badge.svg)](https://github.com/Prime-agentai/hook-gauntlet/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -26,10 +27,32 @@ things a hand test never does:
 | **Your real history** | Which of the last N thousand tool calls you actually made would this hook block? How much latency does it add? | `gauntlet replay` |
 | **Bypass mutations** | Does it still block when the same command is spelled differently? | `gauntlet fuzz` |
 | **Its previous version** | What does this hook PR newly block, and what does it stop protecting? | `gauntlet diff --against main` |
-
 | **Your own rules** | Your `CLAUDE.md` says "never force-push" and gives examples. Does the hook enforce that, in every spelling? | `gauntlet rules` |
 
 Plus `gauntlet test` (TOML expectations for CI, JUnit output) and `gauntlet check` (one call, every hook, every decision).
+
+### Not only Claude Code: `--protocol codex|gemini|freehand`
+
+The same guard script can block in one harness and let the call run in another. In Codex,
+`permissionDecision: "ask"`, a deny without a reason, or `exit 2` with an empty stderr counts as a
+*failed hook*, so the command runs. Gemini CLI ignores the exit code whenever the output parses as
+JSON. Freehand blocks on any non-zero exit, including a crash. Our own example guard blocked 16 of
+21 dangerous seeds in Claude Code and **0 of 21 in Gemini CLI and Freehand**. With `--protocol`,
+every command runs the hook the way that harness does: payload, tool names (`run_shell_command`,
+`apply_patch`), hook selection, shell, and how the answer is read. The answer that blocks in all
+four: nothing on stdout, the reason on stderr, exit 2.
+
+```bash
+gauntlet fuzz --pack all --protocol gemini --hook "python3 guard.py"
+gauntlet test examples/freehand/cases.toml --protocol freehand    # a tested Freehand pre_bash policy
+```
+
+For [Freehand](https://github.com/microsoft/FreeHand), which by design has no sandbox and no
+approval prompt, `examples/freehand/pre_bash_policy.py` is a one-file stdlib `pre_bash` policy with
+the four starting rules proposed in [FreeHand#293](https://github.com/microsoft/FreeHand/issues/293).
+It lets 0 of 1,484 depth-2 rewrites through, where the regex version lets 586 through. The Freehand
+adapter agrees with Freehand's own hook runner on 20 of 20 decisions. Matrix, sources and
+numbers: [`docs/harnesses.md`](docs/harnesses.md).
 
 On our own regex-based guard, `fuzz` found 22 bypasses across 61 mutants of five seeds (`\git push ...`,
 `bash -c '...'`, a variable holding the program name), and `replay` over 2,120 real tool calls
@@ -337,6 +360,7 @@ Implemented from the [hooks reference](https://code.claude.com/docs/en/hooks):
 * hook selection: `matcher` (exact names, `|` lists, regex) and the `if` permission rule (`Bash(git *)`, `Bash(npm run test:*)`, `Edit(*.ts)`, `Edit(src/**)`, `WebFetch(domain:...)`); `gauntlet hooks` marks the forms it can only approximate
 * settings discovery: `~/.claude/settings.json`, `.claude/settings.json`, `.claude/settings.local.json`, or `--settings FILE`; shell form and exec form (`args`, `${CLAUDE_PROJECT_DIR}` expansion)
 * several hooks on one call: they run in parallel, the most restrictive answer wins (deny > defer > ask > allow), latency is the slowest hook, and an identical handler defined in more than one settings file runs once
+* other harnesses with `--protocol`: Codex CLI (`PreToolUse`, `apply_patch` for file edits, its stricter output rules), Gemini CLI (`BeforeTool`, its tool names, JSON-before-exit-code, millisecond timeouts) and Freehand (`pre_bash`, `/bin/sh`, any non-zero exit blocks, fails closed). Each adapter names the source file and commit it was read from in [`docs/harnesses.md`](docs/harnesses.md)
 
 ## Safety notes
 
@@ -350,6 +374,7 @@ Implemented from the [hooks reference](https://code.claude.com/docs/en/hooks):
 
 ## Limitations
 
+* The Codex and Gemini CLI adapters follow those projects' source at the commits named in `docs/harnesses.md`; we have not run the CLIs themselves here (both need a signed-in account). The Freehand adapter is also checked against Freehand's own runner. If a harness changes its hook code, re-check against it.
 * Command hooks only. `http`, `prompt`, `agent` and `mcp_tool` handlers are listed by `gauntlet hooks` but not executed.
 * `PreToolUse` only for now. `PostToolUse` and `UserPromptSubmit` payloads are on the roadmap.
 * `push-refspec` assumes no `remote.<name>.push` mapping is configured: with one, `git push origin main` follows the mapping and `main:main` does not.
@@ -363,7 +388,8 @@ Implemented from the [hooks reference](https://code.claude.com/docs/en/hooks):
 - [x] `gauntlet rules`: check a hook against the `ok:`/`bad:` examples of rule blocks in your markdown (0.2.0)
 - [ ] `gauntlet rules` for `.ratchet/checks.yaml` (needs a YAML reader; the package has no dependencies today)
 - [ ] `PostToolUse`, `UserPromptSubmit` and `Stop` events (replay prompts from history too)
-- [ ] Codex CLI and Gemini CLI hook formats
+- [x] Codex CLI, Gemini CLI and Freehand hook protocols: `--protocol` (0.4.0)
+- [ ] Cursor, Copilot CLI and OpenCode hook protocols
 - [ ] `gauntlet minimize`: shrink a large real-history corpus to the calls that exercise distinct hook branches
 - [ ] More operators: `xargs`, `find -exec`, `$(printf ...)` program names, interpreter one-liners
 - [ ] `--format sarif` for code-scanning UIs

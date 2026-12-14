@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0 (2026-12-14)
+
+Hooks for Codex CLI, Gemini CLI and Freehand, not only Claude Code: `--protocol codex|gemini|freehand`.
+
+- New `src/hook_gauntlet/harness.py`: one adapter per harness, built from that harness's source code (commits in `docs/harnesses.md`). It covers the stdin payload, how Claude-shaped calls map to that harness's tools (Codex `apply_patch` for Write/Edit, Gemini `run_shell_command`/`write_file`/`replace`/`read_file`/`web_fetch`/`mcp_<server>_<tool>`, Freehand's single shell), hook selection (Codex matcher aliases, Gemini regex matchers, no matcher in Freehand), the shell, and how exit code and output are read. Every command (`test`, `check`, `replay`, `fuzz`, `diff`, `rules`, `hooks`) takes `--protocol`. Calls a harness cannot make are skipped and counted on stderr.
+- Settings discovery per harness: `.codex/hooks.json`, `.gemini/settings.json` (millisecond timeouts, 60 s default), `~/.freehand/config.json` (string or object entries, `timeout_s` clamped to 1-120 s, as Freehand does).
+- The Freehand adapter agrees with Freehand's own `hooks.run_event` (microsoft/FreeHand a5e3ebe) on 20 of 20 decisions and reasons: `scripts/freehand_crosscheck.py`, `tests/test_freehand_crosscheck.py` (runs in CI against a fresh clone).
+- `examples/hooks/hardened_guard.py` now runs in all four harnesses. In 0.3.0 it answered with JSON on exit 0, so `fuzz --pack all` showed it blocked 0 of 21 seeds under Gemini CLI and 0 of 20 under Freehand, and the protected Write under Codex (which arrives as `apply_patch`). Now 16/21 (16/20 in Freehand) with 0 of 284 rewrites through, everywhere.
+- New `examples/freehand/`: `pre_bash_policy.py`, a one-file stdlib policy with the four starting rules proposed in microsoft/FreeHand#293; `regex_policy.py`, the regex version the issue describes; `cases.toml` and `benign.jsonl`. Measured: the regex version lets 586 of 1,484 depth-2 rewrites through and wrongly refuses 3 of 20 everyday commands; the parsed version lets 0 through and refuses none (`docs/harnesses.md`).
+- Fixed: `end-of-options` composed after `flags-last` produced `rm -- ~ -rf`, which is not recursive, so it was not a meaning-preserving rewrite. `--` is no longer inserted before a later option. Found by fuzzing the new Freehand policy.
+- `scripts/protocol_matrix.py` prints how each harness reads the same hook answer (the table in `docs/harnesses.md`).
+- 65 new tests (264 total, 4 of them need `FREEHAND_SRC`).
+
 ## 0.3.0 (2026-12-08)
 
 Six new meaning-preserving mutation operators, taken from the hook-bypass classes in [FreeDaDon/tac](https://github.com/FreeDaDon/tac)'s hostile-agent hook review (`.claude/hooks/pre_tool_use.py`, `adws/adw_tests/test_hook_bypasses.py`, MIT). Thanks to that work for the bypass catalogue.

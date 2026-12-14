@@ -11,13 +11,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
+from .harness import CLAUDE, Harness
 from .matching import selects
 from .model import Hook, HookResult, Outcome, ToolCall, Verdict
 from .protocol import build_payload, run_hook
 
 
 class Runner:
-    """Evaluates tool calls against hooks the way Claude Code's PreToolUse stage would."""
+    """Evaluates tool calls against hooks the way a harness's pre-tool hook stage would (default: Claude Code)."""
 
     def __init__(
         self,
@@ -29,6 +30,7 @@ class Runner:
         env: Mapping[str, str] | None = None,
         event: str = "PreToolUse",
         permission_mode: str = "default",
+        harness: Harness = CLAUDE,
     ) -> None:
         self.hooks = hooks
         self.project_dir = project_dir
@@ -37,18 +39,35 @@ class Runner:
         self.env = env
         self.event = event
         self.permission_mode = permission_mode
+        self.harness = harness
+
+    def supports(self, call: ToolCall) -> bool:
+        """False when the harness has no tool that can make this call (e.g. Edit in Freehand)."""
+        return self.harness.translate(call) is not None
 
     def evaluate(self, call: ToolCall) -> Outcome:
-        payload = build_payload(call, event=self.event, cwd=str(self.project_dir), permission_mode=self.permission_mode)
+        h = self.harness
+        wire = h.translate(call)
+        if wire is None:
+            return Outcome(call=call, unsupported=True)
+        if h is CLAUDE:
+            # Claude Code: honour a non-default event name given to the Runner (tests use it).
+            payload = build_payload(call, event=self.event, cwd=str(self.project_dir),
+                                    permission_mode=self.permission_mode)
+            chosen = [selects(hook, call, self.event) for hook in self.hooks]
+        else:
+            payload = h.payload(call, wire, str(self.project_dir), self.permission_mode)
+            chosen = [h.selects(hook, call, wire) for hook in self.hooks]
         results: list[HookResult] = []
-        for hook in self.hooks:
-            if not selects(hook, call, self.event):
+        for hook, run in zip(self.hooks, chosen):
+            if not run:
                 results.append(HookResult(hook=hook, verdict=Verdict.NONE, skipped=True))
                 continue
             results.append(
-                run_hook(hook, payload, project_dir=str(self.project_dir), env=self.env, timeout=self.timeout)
+                run_hook(hook, payload, project_dir=str(self.project_dir), env=self.env, timeout=self.timeout,
+                         harness=None if h is CLAUDE else h)
             )
-        return Outcome(call=call, results=results)
+        return Outcome(call=call, results=results, via=wire.via)
 
     def evaluate_all(
         self, calls: Iterable[ToolCall], progress: Callable[[int, int], None] | None = None

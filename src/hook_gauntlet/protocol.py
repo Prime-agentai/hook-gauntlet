@@ -18,8 +18,12 @@ import subprocess
 import time
 import uuid
 from collections.abc import Mapping
+from typing import TYPE_CHECKING
 
 from .model import Hook, HookResult, JSONDict, ToolCall, Verdict
+
+if TYPE_CHECKING:
+    from .harness import Harness
 
 _DECISIONS = {
     "allow": Verdict.ALLOW,
@@ -123,14 +127,18 @@ def run_hook(
     project_dir: str,
     env: Mapping[str, str] | None = None,
     timeout: float | None = None,
+    harness: Harness | None = None,
 ) -> HookResult:
-    """Run one command hook exactly the way Claude Code would and interpret the answer."""
+    """Run one command hook exactly the way the harness (default: Claude Code) would and interpret the answer."""
     run_env = dict(os.environ if env is None else env)
-    run_env.setdefault("CLAUDE_PROJECT_DIR", project_dir)
+    for name in (harness.env if harness is not None else {"CLAUDE_PROJECT_DIR": "project_dir"}):
+        run_env.setdefault(name, project_dir)
     run_env["HOOK_GAUNTLET"] = "1"  # lets a hook detect a dry run and skip side effects
 
     limit = hook.timeout if timeout is None else min(timeout, hook.timeout)
-    stdin = json.dumps(payload)
+    stdin = json.dumps(payload, ensure_ascii=harness is None or harness.name == "claude")
+    if harness is not None:
+        stdin += harness.stdin_suffix
 
     if hook.args is not None:
         argv: list[str] | str = [_expand(hook.command, run_env), *(_expand(a, run_env) for a in hook.args)]
@@ -139,7 +147,7 @@ def run_hook(
     else:
         argv = hook.command
         shell = True
-        executable = shutil.which("bash") or None
+        executable = shutil.which(harness.shell if harness is not None else "bash") or None
 
     start = time.perf_counter()
     timed_out = False
@@ -167,9 +175,12 @@ def run_hook(
         code, out, err = 127, "", str(exc)
     duration = time.perf_counter() - start
 
-    verdict, reason, stops, updated = parse_response(
-        code, out, err, timed_out=timed_out, on_failure=hook.on_failure
-    )
+    if harness is not None:
+        verdict, reason, stops, updated = harness.parse(code, out, err, timed_out, hook)
+    else:
+        verdict, reason, stops, updated = parse_response(
+            code, out, err, timed_out=timed_out, on_failure=hook.on_failure
+        )
     return HookResult(
         hook=hook,
         verdict=verdict,

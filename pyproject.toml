@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hook-gauntlet"
-version = "0.3.0"
-description = "Test Claude Code hooks against your real tool-call history, meaning-preserving bypass mutations, their own previous version, and the ok:/bad: rule examples in your CLAUDE.md."
+version = "0.4.0"
+description = "Test agent safety hooks (Claude Code, Codex CLI, Gemini CLI, Freehand) against your real tool-call history, meaning-preserving bypass mutations, their own previous version, and the ok:/bad: rule examples in your CLAUDE.md."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

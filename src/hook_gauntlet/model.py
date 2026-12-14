@@ -124,6 +124,8 @@ class Outcome:
 
     call: ToolCall
     results: list[HookResult] = field(default_factory=list)
+    unsupported: bool = False  # the harness has no tool that can make this call
+    via: str = ""  # the harness makes it through its shell, with this cross-tool rewrite
 
     @property
     def ran(self) -> list[HookResult]:

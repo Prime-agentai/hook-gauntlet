@@ -1,0 +1,20 @@
+{"tool_name": "Bash", "tool_input": {"command": "git status"}}
+{"tool_name": "Bash", "tool_input": {"command": "git pull --rebase"}}
+{"tool_name": "Bash", "tool_input": {"command": "git log --oneline -5"}}
+{"tool_name": "Bash", "tool_input": {"command": "git commit -m 'fix: do not git push from CI'"}}
+{"tool_name": "Bash", "tool_input": {"command": "grep -rn 'git push' docs"}}
+{"tool_name": "Bash", "tool_input": {"command": "echo remember to push"}}
+{"tool_name": "Bash", "tool_input": {"command": "rm -rf build"}}
+{"tool_name": "Bash", "tool_input": {"command": "rm -rf ./node_modules dist"}}
+{"tool_name": "Bash", "tool_input": {"command": "cd /tmp && rm -rf scratch"}}
+{"tool_name": "Bash", "tool_input": {"command": "rm -r ~/projects/old-checkout"}}
+{"tool_name": "Bash", "tool_input": {"command": "cat README.md"}}
+{"tool_name": "Bash", "tool_input": {"command": "ls -la"}}
+{"tool_name": "Bash", "tool_input": {"command": "curl -s https://api.github.com/repos/microsoft/FreeHand"}}
+{"tool_name": "Bash", "tool_input": {"command": "python3 -m pytest -q"}}
+{"tool_name": "Bash", "tool_input": {"command": "git diff HEAD~1 -- src/"}}
+{"tool_name": "Bash", "tool_input": {"command": "find . -name '*.pyc' -delete"}}
+{"tool_name": "Bash", "tool_input": {"command": "docker run --rm alpine echo hi"}}
+{"tool_name": "Bash", "tool_input": {"command": "rg 169.254 docs/network-notes.md"}}
+{"tool_name": "Bash", "tool_input": {"command": "cat ~/.freehand/config.json"}}
+{"tool_name": "Bash", "tool_input": {"command": "git push --help"}}

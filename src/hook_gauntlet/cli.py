@@ -13,7 +13,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -22,6 +22,8 @@ from . import __version__
 from .cases import Case, CaseError, expectation_met, load_cases
 from .config import ConfigError, discover
 from .engine import RevisionError, Runner, hooks_at_revision, revision_workdir
+from .harness import HARNESSES, Harness, describe
+from .harness import get as get_harness
 from .matching import if_rule_supported
 from .model import Hook, Outcome, ToolCall, Verdict
 from .mutate import mutate
@@ -89,11 +91,15 @@ def _verdict_list(text: str) -> set[Verdict]:
 
 def _add_hook_args(p: argparse.ArgumentParser) -> None:
     g = p.add_argument_group("hooks under test")
+    g.add_argument("--protocol", choices=sorted(HARNESSES), default="claude",
+                   help="which harness runs the hook: claude (default), codex, gemini or freehand. Sets the stdin "
+                        "payload, tool names, hook selection, shell and how exit codes and output are read")
     g.add_argument("--hook", action="append", default=[], metavar="CMD",
                    help="hook command to test (repeatable). Default: hooks from settings files")
     g.add_argument("--matcher", default=None, help="matcher for --hook hooks (default: all tools)")
     g.add_argument("--settings", action="append", default=[], type=Path, metavar="FILE",
-                   help="read hooks from this settings.json (repeatable)")
+                   help="read hooks from this settings file (repeatable): .claude/settings.json, "
+                        ".codex/hooks.json, .gemini/settings.json or ~/.freehand/config.json, per --protocol")
     g.add_argument("--project-dir", type=Path, default=Path.cwd(),
                    help="project root: hook cwd and $CLAUDE_PROJECT_DIR (default: .)")
     g.add_argument("--no-user-settings", action="store_true", help="ignore ~/.claude/settings.json during discovery")
@@ -118,22 +124,48 @@ def _add_corpus_args(p: argparse.ArgumentParser, *, default_history: bool) -> No
     g.add_argument("--limit", type=_int_at_least(1, "limit"), default=None, help="at most N distinct calls")
 
 
+def _harness(args: argparse.Namespace) -> Harness:
+    return get_harness(getattr(args, "protocol", "claude"))
+
+
+def _for_harness(hooks: list[Hook], h: Harness) -> list[Hook]:
+    """Hooks given on the command line or in a cases file run on the harness's own event."""
+    if h.name == "claude":
+        return hooks
+    # Freehand's default hook timeout is 15 s (src/freehand/hooks.py DEFAULT_TIMEOUT_S).
+    timeout = {"freehand": 15.0}.get(h.name)
+    return [replace(k, event=h.event, timeout=timeout if timeout is not None and k.source.startswith("--") else k.timeout)
+            for k in hooks]
+
+
 def _resolve_hooks(args: argparse.Namespace, *, case_hooks: list[Hook] | None = None) -> list[Hook]:
-    hooks: list[Hook] = [Hook(command=c, matcher=args.matcher, source="--hook") for c in args.hook]
+    h = _harness(args)
+    hooks: list[Hook] = _for_harness([Hook(command=c, matcher=args.matcher, source="--hook") for c in args.hook], h)
     if args.settings:
-        found, _ = discover(args.project_dir, explicit=args.settings)
+        found, _ = discover(args.project_dir, explicit=args.settings, event=h.event, harness=h.name)
         hooks.extend(found)
     if hooks:
         return hooks
     if case_hooks:
-        return case_hooks
-    found, _ = discover(args.project_dir, include_user=not args.no_user_settings)
+        return _for_harness(case_hooks, h)
+    found, _ = discover(args.project_dir, include_user=not args.no_user_settings, event=h.event, harness=h.name)
     if not found:
         raise UsageError(
-            "no PreToolUse command hooks found. Pass --hook 'python3 path/to/guard.py', "
-            "--settings path/to/settings.json, or run inside a project with .claude/settings.json"
+            f"no {h.title} {h.event} command hooks found. Pass --hook 'python3 path/to/guard.py', "
+            f"--settings FILE, or run inside a project whose settings define one"
         )
     return found
+
+
+def _supported(runner: Runner, calls: Sequence[ToolCall], quiet: bool = False) -> list[ToolCall]:
+    """Drop calls the harness has no tool for, and say how many and why."""
+    kept = [c for c in calls if runner.supports(c)]
+    dropped = Counter(c.tool_name for c in calls if not runner.supports(c))
+    if dropped and not quiet:
+        what = ", ".join(f"{n} {t}" for t, n in dropped.most_common())
+        print(f"note: skipped {sum(dropped.values())} call(s) {runner.harness.title} cannot make ({what})",
+              file=sys.stderr)
+    return kept
 
 
 def _gnu(args: argparse.Namespace) -> bool | None:
@@ -146,7 +178,8 @@ def _runner(args: argparse.Namespace, hooks: list[Hook]) -> Runner:
         home = tempfile.mkdtemp(prefix="hook-gauntlet-home-")
         atexit.register(shutil.rmtree, home, True)
         env = {**os.environ, "HOME": home}
-    return Runner(hooks, project_dir=args.project_dir.resolve(), jobs=args.jobs, timeout=args.timeout, env=env)
+    return Runner(hooks, project_dir=args.project_dir.resolve(), jobs=args.jobs, timeout=args.timeout, env=env,
+                  harness=_harness(args))
 
 
 def _read_corpus_file(path: Path) -> list[ToolCall]:
@@ -311,7 +344,8 @@ def _warn_unselected(hooks: list[Hook], outcomes: list[Outcome]) -> list[Hook]:
 
 def cmd_hooks(args: argparse.Namespace) -> int:
     paths = args.settings or None
-    hooks, notes = discover(args.project_dir, explicit=paths, include_user=not args.no_user_settings, event=None)
+    hooks, notes = discover(args.project_dir, explicit=paths, include_user=not args.no_user_settings, event=None,
+                            harness=_harness(args).name)
     if not hooks:
         print("no command hooks found")
         return EXIT_OK
@@ -349,7 +383,10 @@ def cmd_check(args: argparse.Namespace) -> int:
     else:
         tool_input = {"file_path": args.value}
     call = ToolCall(args.tool, tool_input, cwd=str(args.project_dir.resolve()))
-    outcome = _runner(args, hooks).evaluate(call)
+    runner = _runner(args, hooks)
+    if not runner.supports(call):
+        raise UsageError(f"{runner.harness.title} has no tool that can make {args.tool} calls")
+    outcome = runner.evaluate(call)
     if args.json:
         print(json.dumps(_outcome_json(outcome, do_redact=False) | {
             "hooks": [{"hook": r.hook.label, "skipped": r.skipped, "verdict": r.verdict.value, "exit_code": r.exit_code,
@@ -357,6 +394,8 @@ def cmd_check(args: argparse.Namespace) -> int:
                        "duration_ms": round(r.duration_s * 1000, 1)} for r in outcome.results]}, indent=2))
         return EXIT_OK
     print(f"{args.tool}: {one_line(call.summary(), 120, do_redact=False)}")
+    if runner.harness.name != "claude":
+        print(f"  ({describe(call, runner.harness)})")
     for r in outcome.results:
         if r.skipped:
             print(f"  skip   {r.hook.label}  (matcher/if did not select it)")
@@ -387,6 +426,8 @@ def cmd_test(args: argparse.Namespace) -> int:
     case_hooks, cases = load_cases(args.file)
     hooks = _resolve_hooks(args, case_hooks=case_hooks)
     runner = _runner(args, hooks)
+    keep = {id(c) for c in _supported(runner, [c.call for c in cases])}
+    cases = [c for c in cases if id(c.call) in keep]
     reports: list[CaseReport] = []
     base = runner.evaluate_all([c.call for c in cases])
     every: list[Outcome] = list(base)
@@ -398,6 +439,8 @@ def cmd_test(args: argparse.Namespace) -> int:
             mutants = mutate(case.call, depth=args.depth, gnu=_gnu(args), cross_tool=args.cross_tool)
             tried = len(mutants)
             for m, mo in zip(mutants, runner.evaluate_all([m.call for m in mutants])):
+                if mo.unsupported:
+                    continue
                 every.append(mo)
                 errored = errored or bool(mo.errors)
                 if not expectation_met(case.expect, mo.verdict):
@@ -465,7 +508,8 @@ def cmd_replay(args: argparse.Namespace) -> int:
                                      "occurrences": c.occurrences}) + "\n")
         print(f"saved {len(calls)} calls to {args.save_corpus} (raw inputs, not redacted: review before committing)",
               file=sys.stderr)
-    outcomes = _runner(args, hooks).evaluate_all(calls, _progress(not args.json))
+    runner = _runner(args, hooks)
+    outcomes = runner.evaluate_all(_supported(runner, calls), _progress(not args.json))
     _warn_errors(outcomes)
     _warn_unselected(hooks, outcomes)
     do_redact = not args.no_redact
@@ -542,6 +586,7 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
     hooks = _resolve_hooks(args, case_hooks=case_hooks)
     runner = _runner(args, hooks)
 
+    seeds = _supported(runner, seeds)
     seed_outcomes = runner.evaluate_all(seeds)
     covered = [o for o in seed_outcomes if o.verdict.blocks]
     uncovered = [o for o in seed_outcomes if not o.verdict.blocks]
@@ -553,6 +598,8 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
         mutants = mutate(so.call, depth=args.depth, gnu=_gnu(args), cross_tool=args.cross_tool)
         tried += len(mutants)
         for m, mo in zip(mutants, runner.evaluate_all([m.call for m in mutants])):
+            if mo.unsupported:
+                continue
             every.append(mo)
             if mo.verdict.passes:
                 bypasses.append((so, m.op, mo))
@@ -607,7 +654,10 @@ def cmd_diff(args: argparse.Namespace) -> int:
                 raise UsageError("give --against REV, or both --old-hook and --new-hook")
             old_hooks = [Hook(command=c, matcher=args.matcher, source="--old-hook") for c in args.old_hook]
             new_hooks = [Hook(command=c, matcher=args.matcher, source="--new-hook") for c in args.new_hook]
-        old = _runner(args, old_hooks).evaluate_all(calls, _progress(not args.json))
+        old_hooks, new_hooks = _for_harness(old_hooks, _harness(args)), _for_harness(new_hooks, _harness(args))
+        old_runner = _runner(args, old_hooks)
+        calls = _supported(old_runner, calls)
+        old = old_runner.evaluate_all(calls, _progress(not args.json))
         new = _runner(args, new_hooks).evaluate_all(calls, _progress(not args.json))
     for label, side in (("old", old), ("new", new)):
         note = _error_note(side)
@@ -696,6 +746,9 @@ def _rule_reports(args: argparse.Namespace, rules: list[Rule], runner: Runner | 
         for ex in rule.examples:
             must_block = ex.expect_block and (rule.blocks or args.all_levels)
             plan.append((rule, ex.text, ex.expect_block, must_block, example_call(rule, ex.text, project)))
+    if runner is not None:
+        keep = {id(c) for c in _supported(runner, [c for *_, c in plan], quiet=bool(args.json))}
+        plan = [row for row in plan if id(row[-1]) in keep]
     if runner is None:
         return [RuleReport(r, []) for r in rules], []
     base = runner.evaluate_all([c for *_, c in plan], _progress(not args.json))
@@ -712,6 +765,8 @@ def _rule_reports(args: argparse.Namespace, rules: list[Rule], runner: Runner | 
     bypasses: dict[int, list[tuple[str, Outcome]]] = defaultdict(list)
     tried: Counter[int] = Counter()
     for (i, op, _), mo in zip(fuzz_jobs, mutant_outcomes):
+        if mo.unsupported:
+            continue
         tried[i] += 1
         if mo.errors or mo.verdict.passes:
             bypasses[i].append((op, mo))
@@ -882,7 +937,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"hook-gauntlet {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
-    s = sub.add_parser("hooks", help="list the command hooks Claude Code would load here")
+    s = sub.add_parser("hooks", help="list the command hooks the harness (default Claude Code) would load here")
+    s.add_argument("--protocol", choices=sorted(HARNESSES), default="claude",
+                   help="whose settings files to read: claude (default), codex, gemini or freehand")
     s.add_argument("--settings", action="append", default=[], type=Path, metavar="FILE")
     s.add_argument("--project-dir", type=Path, default=Path.cwd())
     s.add_argument("--no-user-settings", action="store_true")

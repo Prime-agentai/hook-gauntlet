@@ -18,6 +18,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      # The Freehand adapter is cross-checked against Freehand's own hook runner, at the commit it was read from.
+      - name: Fetch Freehand for the cross-check
+        run: |
+          git init -q "$RUNNER_TEMP/FreeHand"
+          git -C "$RUNNER_TEMP/FreeHand" fetch -q --depth 1 https://github.com/microsoft/FreeHand a5e3ebefb17393649549ff855551e4fd74bccadc
+          git -C "$RUNNER_TEMP/FreeHand" checkout -q FETCH_HEAD
+          echo "FREEHAND_SRC=$RUNNER_TEMP/FreeHand" >> "$GITHUB_ENV"
       # Stdlib-only tool: pytest and mypy are the only extras, and only for the gate itself.
       - name: Offline check
         env:

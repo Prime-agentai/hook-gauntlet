@@ -1,8 +1,8 @@
-"""hook-gauntlet: test Claude Code hooks against real history, mutated attacks and their previous version."""
+"""hook-gauntlet: test agent hooks (Claude Code, Codex CLI, Gemini CLI, Freehand) against real history, mutated attacks and their previous version."""
 
 from __future__ import annotations
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from .model import Hook, HookResult, Outcome, ToolCall, Verdict
 

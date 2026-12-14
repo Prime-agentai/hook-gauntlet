@@ -17,4 +17,11 @@ echo "== dogfood: hardened guard survives fuzzing"
 "$PY" -m hook_gauntlet fuzz --hook "$PY examples/hooks/hardened_guard.py" --pack all > /dev/null
 echo "== dogfood: hardened guard holds the example rule blocks"
 "$PY" -m hook_gauntlet rules examples/rules --hook "$PY examples/hooks/hardened_guard.py" --depth 2 > /dev/null
+echo "== dogfood: hardened guard blocks under every harness protocol"
+for proto in claude codex gemini freehand; do
+  out=$("$PY" -m hook_gauntlet fuzz --hook "$PY examples/hooks/hardened_guard.py" --pack all --protocol "$proto" 2>/dev/null)
+  echo "$out" | grep -q "seeds blocked: 16/" || { echo "hardened guard regressed under --protocol $proto"; echo "$out"; exit 1; }
+done
+echo "== dogfood: Freehand pre_bash policy holds its cases at depth 2"
+"$PY" -m hook_gauntlet test examples/freehand/cases.toml --protocol freehand --depth 2 > /dev/null
 echo "OK"

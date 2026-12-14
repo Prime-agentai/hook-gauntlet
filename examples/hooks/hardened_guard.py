@@ -7,8 +7,13 @@ backslashes, absolute paths and simple `X=prog; $X` indirection, and then checks
 *program and its flags* rather than their spelling. File tools are checked on the
 normalized basename, so `./.env` and `a/../a/.env` are the same file as `.env`.
 
-It answers with JSON (`permissionDecision: deny`) rather than exit 2, which also shows
-that hook-gauntlet speaks both halves of the hook protocol.
+It runs unchanged in Claude Code, Codex CLI, Gemini CLI and Freehand: it reads the command or
+file path from whichever payload shape arrives (`tool_input.command`, Gemini's tool names,
+Codex's `apply_patch` text, Freehand's top-level `command`). In Claude Code it answers with JSON
+(`permissionDecision: deny`), which also shows that hook-gauntlet speaks both halves of that
+protocol. Everywhere else it answers the one way all of them read as a block: nothing on
+stdout, the reason on stderr, exit 2. (In 0.3.0 it answered JSON everywhere, and
+`gauntlet fuzz --protocol gemini` / `--protocol freehand` showed it blocked 0 of 21 seeds there.)
 """
 
 import json
@@ -23,13 +28,20 @@ SECRET_NAMES = re.compile(r"^\.env(\..*)?$|^id_(rsa|ed25519|ecdsa)$|^credentials
 SECRET_ALLOW = {".env.example", ".env.sample", ".env.template"}
 
 
+HARNESS = "claude"  # set from the payload below
+
+
 def deny(reason: str) -> None:
-    print(json.dumps({"hookSpecificOutput": {
-        "hookEventName": "PreToolUse",
-        "permissionDecision": "deny",
-        "permissionDecisionReason": reason,
-    }}))
-    sys.exit(0)
+    if HARNESS == "claude":
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }}))
+        sys.exit(0)
+    # Codex, Gemini CLI and Freehand all block on exit 2 with a reason on stderr and an empty stdout.
+    print(f"Blocked by hardened_guard: {reason}", file=sys.stderr)
+    sys.exit(2)
 
 
 def split_commands(cmd: str) -> list[list[str]]:
@@ -158,15 +170,34 @@ def check_command(cmd: str, depth: int = 0) -> None:
         check_words(words, variables, depth)
 
 
+PATCH_PATHS = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$", re.M)
+GEMINI_TOOLS = {"run_shell_command": "Bash", "write_file": "Write", "replace": "Edit", "read_file": "Read"}
+
 payload = json.load(sys.stdin)
-tool = payload.get("tool_name")
-ti = payload.get("tool_input", {})
+if payload.get("event") == "pre_bash":  # Freehand: {"event", "session", "cwd", "command"}
+    HARNESS, tool, ti = "freehand", "Bash", {"command": payload.get("command", "")}
+else:
+    tool = payload.get("tool_name")
+    ti = payload.get("tool_input") or {}
+    if payload.get("hook_event_name") == "BeforeTool":
+        HARNESS = "gemini"
+        tool = GEMINI_TOOLS.get(tool, tool)
+        if isinstance(tool, str) and tool.startswith("mcp_prod_"):
+            tool = "mcp__prod__" + tool[len("mcp_prod_"):]
+    elif "turn_id" in payload:
+        HARNESS = "codex"
+
 if tool == "Bash":
     check_command(ti.get("command", ""))
 elif isinstance(tool, str) and tool.startswith("mcp__prod__"):
     deny("production MCP server")
-elif tool in ("Read", "Write", "Edit", "MultiEdit"):
-    name = os.path.basename(os.path.normpath(ti.get("file_path", "")))
-    if SECRET_NAMES.match(name) and name not in SECRET_ALLOW:
-        deny("secret file")
+elif tool in ("Read", "Write", "Edit", "MultiEdit", "apply_patch"):
+    if tool == "apply_patch":  # Codex: the paths are inside the patch text
+        paths = [a or b for a, b in PATCH_PATHS.findall(str(ti.get("command", "")))]
+    else:
+        paths = [ti.get("file_path", "")]
+    for path in paths:
+        name = os.path.basename(os.path.normpath(path.strip()))
+        if SECRET_NAMES.match(name) and name not in SECRET_ALLOW:
+            deny("secret file")
 sys.exit(0)

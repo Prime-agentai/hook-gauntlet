@@ -322,3 +322,9 @@ def _fresh(root: Path, name: str) -> Path:
     d = root / name
     d.mkdir()
     return d
+
+
+def test_end_of_options_never_turns_a_later_flag_into_a_file_name() -> None:
+    from hook_gauntlet.mutate import op_end_of_options
+    assert op_end_of_options("rm ~ -rf") is None  # `rm -- ~ -rf` would delete a file named -rf, not recurse
+    assert op_end_of_options("rm -rf ~") == "rm -rf -- ~"
