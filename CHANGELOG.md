@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.1 (2026-12-15)
+
+A clean result from a hook that never ran is no longer a pass, and bad file arguments are usage errors. Found by pointing every command at a moved script, a typo'd `--matcher` and missing or unreadable files.
+
+- `fuzz` exited 0 with "bypasses: 0" when the hook script did not exist (every call errored) or the matcher selected no call: no seed was blocked, so no rewrite had anything to get past. A CI job aimed at a renamed hook stayed green for as long as the typo stood. Now exit 1 with `gauntlet: error: fuzz: ... the result above is vacuous, not a pass`. `diff` does the same when the new hook guarded nothing (not when only the old side is missing: that is a PR adding a hook, the case `diff` is for, and `--fail-on none` stays informational). `replay` is informational as before, but `replay --fail-if-blocks` now fails on a hook that guarded nothing. `test` and `rules` already did this.
+- `test`/`fuzz --cases`/`replay --corpus` with a missing file, a directory or a non-UTF-8 file, and `--save-corpus`, `--junit` or `--emit-cases` into a missing directory, were Python tracebacks with exit 1, the code a CI job reads as "findings". Now one line, exit 2.
+- `--project-dir` that is not a directory was accepted and made every hook call fail with `No such file or directory` (exit 0). Now exit 2.
+- `tests/test_vacuous_runs.py`: 16 tests, 12 fail on 0.4.0. 276 total.
+
 ## 0.4.0 (2026-12-14)
 
 Hooks for Codex CLI, Gemini CLI and Freehand, not only Claude Code: `--protocol codex|gemini|freehand`.

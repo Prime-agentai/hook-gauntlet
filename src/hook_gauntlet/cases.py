@@ -81,6 +81,10 @@ def load_cases(path: Path) -> tuple[list[Hook], list[Case]]:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as exc:
         raise CaseError(f"{path}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise CaseError(f"{path}: not valid UTF-8 text") from exc
+    except OSError as exc:
+        raise CaseError(f"{path}: cannot read ({exc.strerror or exc})") from exc
     hooks = [_hook(h, f"{path}[hook {i}]") for i, h in enumerate(data.get("hook", []), 1)]
     cases: list[Case] = []
     for i, raw in enumerate(data.get("case", []), 1):

@@ -232,6 +232,8 @@ NEWLY ALLOWED (check for lost protection): 4
 It materializes the hook script's whole directory at that revision, so `from rules import ...` still
 resolves. Exit code 1 on any change (`--fail-on newly-allowed|newly-blocked|none` to narrow it).
 
+**Exit codes (all commands):** `0` clean, `1` findings, `2` usage error (bad argument, unreadable file). `fuzz`, `diff` and `replay --fail-if-blocks` also exit `1` when the hook guarded nothing (the script errored on every call, or the matcher selected no call), because "0 bypasses" from a hook that never ran is not a pass.
+
 ## `gauntlet rules`: your CLAUDE.md is the spec (new in 0.2.0)
 
 Guardrails increasingly live next to the prose they enforce: a fenced ```` ```rule ```` block in

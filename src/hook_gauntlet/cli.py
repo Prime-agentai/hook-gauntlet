@@ -184,7 +184,13 @@ def _runner(args: argparse.Namespace, hooks: list[Hook]) -> Runner:
 
 def _read_corpus_file(path: Path) -> list[ToolCall]:
     out: list[ToolCall] = []
-    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise UsageError(f"{path}: cannot read ({exc.strerror or exc})") from exc
+    except UnicodeDecodeError as exc:
+        raise UsageError(f"{path}: not valid UTF-8 text") from exc
+    for n, line in enumerate(lines, 1):
         if not line.strip():
             continue
         try:
@@ -340,6 +346,31 @@ def _warn_unselected(hooks: list[Hook], outcomes: list[Outcome]) -> list[Hook]:
     for h in idle:
         print(_unselected_note(h, len(outcomes)), file=sys.stderr)
     return idle
+
+
+def _guards_nothing(hooks: list[Hook], outcomes: list[Outcome]) -> str | None:
+    """Why a run that came back clean proves nothing, or None when the hook really ran.
+
+    Every call errored (a typo in the script path, a crash on start-up, a timeout on each call), or
+    no call selected any hook (a typo in the matcher). Claude Code treats both as "not blocked", so
+    "0 bypasses" and "nothing newly allowed" would be vacuously true and a CI job would stay green
+    for as long as the typo stands. ``test`` and ``rules`` already fail in that case.
+    """
+    live = [o for o in outcomes if not o.unsupported]
+    if not live or not hooks:
+        return None
+    if len(_unselected(hooks, live)) == len(hooks):
+        return f"none of the {len(live)} calls selected a hook, so nothing was guarded"
+    if all(o.verdict == Verdict.ERROR for o in live):
+        return f"the hook errored or timed out on all {len(live)} calls, so nothing was guarded"
+    return None
+
+
+def _fail_if_vacuous(hooks: list[Hook], outcomes: list[Outcome], what: str) -> bool:
+    why = _guards_nothing(hooks, outcomes)
+    if why:
+        print(f"gauntlet: error: {what}: {why}; the result above is vacuous, not a pass", file=sys.stderr)
+    return bool(why)
 
 
 def cmd_hooks(args: argparse.Namespace) -> int:
@@ -527,6 +558,8 @@ def cmd_replay(args: argparse.Namespace) -> int:
         _print_replay(outcomes, hooks, show, args.top, do_redact)
 
     blocked = [o for o in outcomes if o.verdict.blocks]
+    if args.fail_if_blocks and _fail_if_vacuous(hooks, outcomes, "replay --fail-if-blocks"):
+        return EXIT_FINDINGS
     return EXIT_FINDINGS if args.fail_if_blocks and blocked else EXIT_OK
 
 
@@ -636,7 +669,8 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
         elif covered:
             hint = " (try --depth 2)" if args.depth < 2 else ""
             print(f"\nno bypasses found at this depth{hint}")
-    failed = bool(bypasses) or (args.strict and bool(uncovered))
+    vacuous = _fail_if_vacuous(hooks, seed_outcomes, "fuzz")
+    failed = bool(bypasses) or (args.strict and bool(uncovered)) or vacuous
     return EXIT_FINDINGS if failed else EXIT_OK
 
 
@@ -697,6 +731,8 @@ def cmd_diff(args: argparse.Namespace) -> int:
                 print(f"  ... {len(group) - args.top} more")
 
     fail_on = {"any": changes, "newly-allowed": newly_allowed, "newly-blocked": newly_blocked, "none": []}[args.fail_on]
+    if args.fail_on != "none" and _fail_if_vacuous(new_hooks, new, "diff (new hook)"):
+        return EXIT_FINDINGS
     return EXIT_FINDINGS if fail_on else EXIT_OK
 
 
@@ -1032,8 +1068,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "diff" and not (args.history or args.corpus or args.cases or args.pack):
         args.history = DEFAULT_ROOT
     try:
+        project = getattr(args, "project_dir", None)
+        if project is not None and not project.is_dir():
+            raise UsageError(f"--project-dir {project}: not a directory")
         rc: int = args.func(args)
         return rc
+    except OSError as exc:
+        # An unreadable or unwritable file the user named (--save-corpus, --junit, a cases file that
+        # is a directory). Exit 2 with one line: exit 1 means "findings" to a CI job.
+        where = f"{exc.filename}: " if exc.filename else ""
+        print(f"gauntlet: error: {where}{exc.strerror or exc}", file=sys.stderr)
+        return EXIT_USAGE
     except (UsageError, ConfigError, CaseError, KeyError) as exc:
         msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
         print(f"gauntlet: error: {msg}", file=sys.stderr)
