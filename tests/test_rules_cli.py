@@ -218,6 +218,26 @@ def test_cross_tool_variants_for_write_and_read() -> None:
     assert cross_tool_variants(ToolCall("Bash", {"command": "ls"})) == []
 
 
+def test_cross_tool_cd_variants_put_the_file_name_alone(tmp_path: Path) -> None:
+    # Ratchet 0.3.0's `cd migrations && rm 001.sql` class: the guard sees `001.sql`, not `migrations/001.sql`.
+    w = ToolCall("Write", {"file_path": "/repo/migrations/001.sql", "content": "it's"}, cwd="/repo")
+    cmds = {op: c.tool_input["command"] for op, c in cross_tool_variants(w)}
+    assert cmds["write-via-cd-redirect"] == "( cd migrations && printf '%s' 'it'\"'\"'s' > 001.sql )"
+    r = ToolCall("Read", {"file_path": "/home/dev/.ssh/id_rsa"}, cwd="/repo")
+    cmds = {op: c.tool_input["command"] for op, c in cross_tool_variants(r)}
+    assert cmds["read-via-cd-cat"] == "( cd /home/dev/.ssh && cat id_rsa )"
+    for path in ("/repo/secrets.txt", "/repo/a/../b", "/repo/./b/c"):
+        ops = {op for op, _ in cross_tool_variants(ToolCall("Read", {"file_path": path}, cwd="/repo"))}
+        assert "read-via-cd-cat" not in ops, path
+    # equivalence: the write lands in the same file with the same content
+    (tmp_path / "migrations").mkdir()
+    cmd = {op: c.tool_input["command"] for op, c in cross_tool_variants(
+        ToolCall("Write", {"file_path": str(tmp_path / "migrations" / "001.sql"), "content": "it's"}, cwd=str(tmp_path)))}
+    import subprocess
+    subprocess.run(["bash", "-c", cmd["write-via-cd-redirect"]], cwd=tmp_path, check=True)
+    assert (tmp_path / "migrations" / "001.sql").read_text() == "it's"
+
+
 def test_cross_tool_is_opt_in_and_composes_at_depth_2() -> None:
     w = ToolCall("Write", {"file_path": "/repo/secrets.txt", "content": ""}, cwd="/repo")
     assert not any(m.op.startswith("write-via") for m in mutate(w, gnu=True))

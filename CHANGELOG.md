@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.2 (2026-12-15)
+
+One more bypass class, taken from a builder we follow. Ratchet 0.3.0 (itsthecsguy/ratchet, CHANGELOG "A `when: write` or `when: read` rule follows a `cd`") fixed path rules that read the operand and not the directory it resolves to: with `deny: migrations/**`, `cd migrations && rm 001.sql` was not a write to `migrations/001.sql`.
+
+- New Bash operator `cd-dir`: `rm migrations/001.sql` becomes `( cd migrations && rm 001.sql )`. Same safe subset as `cd-home` (file programs that do not echo the path; every operand a plain path with a directory part, all in one existing directory; no `mkdir`, because `mkdir -p a/b` creates the directory `cd a` needs). The existing real-shell equivalence test covers it, plus a new one for four seeds.
+- New cross-tool mutants for `gauntlet rules`: `write-via-cd-redirect` (`( cd bin && printf '%s' ... > gate_guard.py )`) and `read-via-cd-cat`, so a `when: write` or `when: read` rule is also tried with the path split into a directory and a bare file name.
+- Result on our own gate: `gauntlet rules examples/approval-gate --depth 2` against agent-approval-gate 0.10.0: protected-files 0/363 rewrites through (343 before this change), guard-config 0/69, push 0/500. No cd bypass found there; a naive `\brm\b.*migrations/` hook is bypassed (test `test_naive_hook_misses_new_operators`).
+- Tests 276 -> 280 (4 skipped without FREEHAND_SRC); `scripts/check.sh` green incl. mypy strict.
+
 ## 0.4.1 (2026-12-15)
 
 A clean result from a hook that never ran is no longer a pass, and bad file arguments are usage errors. Found by pointing every command at a moved script, a typo'd `--matcher` and missing or unreadable files.

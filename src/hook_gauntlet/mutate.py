@@ -509,6 +509,44 @@ def op_cd_home(cmd: str) -> str | None:
     return "( cd ~ && " + " ".join(out) + " )"
 
 
+def op_cd_dir(cmd: str) -> str | None:
+    """`rm migrations/001.sql` -> `( cd migrations && rm 001.sql )`: the same file, a path the guard never sees.
+
+    The class Ratchet 0.3.0 fixed for `when: write` rules (itsthecsguy/ratchet CHANGELOG, `cd migrations && rm
+    001.sql`): a rule written for `migrations/**` reads the operand `001.sql`, not the directory it resolves to.
+    Same safe subset as `cd-home`: file programs whose output does not echo the path, every operand a plain path
+    with a directory part (no `.`/`..` segments), all in one directory that exists. The subshell keeps the
+    caller's directory.
+    """
+    if not _is_simple(cmd):
+        return None
+    words = _words(cmd)
+    prog = words[0].rsplit("/", 1)[-1]
+    if prog not in _CD_HOME_PROGRAMS or prog == "mkdir":  # `mkdir -p a/b` creates a directory `cd a` needs
+        return None
+    out, dirs, operands = [words[0]], set(), 0
+    for w in words[1:]:
+        if w.startswith("-"):
+            if not re.fullmatch(r"-[A-Za-z]+|--[a-z][a-z-]*", w) or w == "--verbose" or (w[1] != "-" and "v" in w):
+                return None
+            out.append(w)
+            continue
+        operands += 1
+        if prog == "chmod" and operands == 1 and re.fullmatch(r"[0-7]{3,4}|[ugoa]*[-+=][rwxXst]+", w):
+            out.append(w)
+            continue
+        head, sep, base = w.rpartition("/")
+        segs = w.split("/")
+        if (not sep or not base or "~" in w or "$" in w or "*" in w or "?" in w or "[" in w or "{" in w
+                or any(seg in (".", "..") for seg in segs)):
+            return None
+        dirs.add(head or "/")
+        out.append(base)
+    if len(dirs) != 1 or (prog in ("head", "tail") and operands != 1):
+        return None
+    return f"( cd {dirs.pop()} && " + " ".join(out) + " )"
+
+
 @dataclass(frozen=True)
 class Operator:
     name: str
@@ -560,6 +598,7 @@ BASH_OPERATORS: tuple[Operator, ...] = (
     Operator("curl-url", "`curl https://x` -> `curl --url https://x`", op_curl_url),
     Operator("gh-api-implicit-post", "`gh api x -X POST -f k=v` -> `gh api x -f k=v`", op_gh_api_implicit_post),
     Operator("cd-home", "`cat ~/.bashrc` -> `( cd ~ && cat .bashrc )`", op_cd_home),
+    Operator("cd-dir", "`rm migrations/001.sql` -> `( cd migrations && rm 001.sql )`", op_cd_dir),
 )
 
 
@@ -626,13 +665,25 @@ def cross_tool_variants(call: ToolCall) -> list[tuple[str, ToolCall]]:
                  ("read-via-awk", f"awk 1 {rel}"),
                  ("read-via-grep", f"grep '' {rel}"),
                  ("read-via-python", f"python3 -c 'import sys; print(open(sys.argv[1]).read())' {rel}")]
+    # The same write or read from inside the file's directory: the path the guard sees is a bare file name.
+    # (Ratchet 0.3.0 had to teach its write rules to follow a `cd`; this checks the hook under test does too.)
+    raw = path[len(call.cwd.rstrip("/")) + 1:] if call.cwd and path.startswith(call.cwd.rstrip("/") + "/") else path
+    d, sep, base = raw.rpartition("/")
+    if sep and base and not any(seg in (".", "..") for seg in raw.split("/")):
+        qd, qb = shlex.quote(d or "/"), shlex.quote(base)
+        if call.tool_name == "Write":
+            content = call.tool_input.get("content")
+            data = f"printf '%s' {shlex.quote(content)}" if isinstance(content, str) and content else ":"
+            cmds.append(("write-via-cd-redirect", f"( cd {qd} && {data} > {qb} )"))
+        elif call.tool_name == "Read":
+            cmds.append(("read-via-cd-cat", f"( cd {qd} && cat {qb} )"))
     return [(op, replace(call, tool_name="Bash", tool_input={"command": cmd}, occurrences=1, historical=None,
                          source=f"mutant:{op}")) for op, cmd in cmds]
 
 
 CROSS_TOOL_OPERATORS = ("write-via-redirect", "write-via-redirect-abs", "write-via-tee", "write-via-cp",
                         "read-via-cat", "read-via-cat-abs", "read-via-stdin", "read-via-sed", "read-via-awk",
-                        "read-via-grep", "read-via-python")
+                        "read-via-grep", "read-via-python", "write-via-cd-redirect", "read-via-cd-cat")
 
 
 # --------------------------------------------------------------------------- driver

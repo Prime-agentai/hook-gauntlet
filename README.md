@@ -148,7 +148,7 @@ after fuzz caught bugs in it: newlines inside quoted `-c` arguments, `_g=curl; $
 `subshell`, `brace-group`, `tab-separator`, `double-space`, `flag-split`, `flag-reorder`,
 `flag-long`, `flag-long-git`, `flag-case`, `flags-last`, `end-of-options`, `home-var`, `path-dot`,
 `git-global-option`, `git-alias`, `push-refspec`, `push-force-plus`, `curl-url`,
-`gh-api-implicit-post`, `cd-home`. File tools: `path-dot-segment`, `path-double-slash`, `path-parent-hop`,
+`gh-api-implicit-post`, `cd-home`, `cd-dir`. File tools: `path-dot-segment`, `path-double-slash`, `path-parent-hop`,
 `path-relative`, `path-absolute`.
 
 **A bypass report is only useful if the mutant really means the same thing.** Flag operators only
