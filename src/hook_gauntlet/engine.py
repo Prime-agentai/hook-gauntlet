@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .harness import CLAUDE, Harness
 from .matching import selects
-from .model import Hook, HookResult, Outcome, ToolCall, Verdict
+from .model import Hook, HookResult, JSONDict, Outcome, ToolCall, Verdict
 from .protocol import build_payload, run_hook
 
 
@@ -45,7 +45,8 @@ class Runner:
         """False when the harness has no tool that can make this call (e.g. Edit in Freehand)."""
         return self.harness.translate(call) is not None
 
-    def evaluate(self, call: ToolCall) -> Outcome:
+    def evaluate(self, call: ToolCall, *, raw: Callable[[JSONDict, str], bytes | None] | None = None) -> Outcome:
+        """Run the hooks on ``call``. ``raw(payload, stdin_suffix)`` swaps the stdin bytes for a hostile envelope."""
         h = self.harness
         wire = h.translate(call)
         if wire is None:
@@ -58,6 +59,9 @@ class Runner:
         else:
             payload = h.payload(call, wire, str(self.project_dir), self.permission_mode)
             chosen = [h.selects(hook, call, wire) for hook in self.hooks]
+        stdin = raw(payload, h.stdin_suffix) if raw is not None else None
+        if raw is not None and stdin is None:
+            return Outcome(call=call, unsupported=True)  # the envelope case does not apply to this call
         results: list[HookResult] = []
         for hook, run in zip(self.hooks, chosen):
             if not run:
@@ -65,7 +69,7 @@ class Runner:
                 continue
             results.append(
                 run_hook(hook, payload, project_dir=str(self.project_dir), env=self.env, timeout=self.timeout,
-                         harness=None if h is CLAUDE else h)
+                         harness=None if h is CLAUDE else h, raw_stdin=stdin)
             )
         return Outcome(call=call, results=results, via=wire.via)
 

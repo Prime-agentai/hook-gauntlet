@@ -13,6 +13,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -21,11 +22,15 @@ from typing import Any
 from . import __version__
 from .cases import Case, CaseError, expectation_met, load_cases
 from .config import ConfigError, discover
+from .envelope import CASES as ENVELOPE_CASES
+from .envelope import EnvelopeCase
+from .envelope import MALFORMED, WIRE_VALID
+from .envelope import select as select_envelopes
 from .engine import RevisionError, Runner, hooks_at_revision, revision_workdir
 from .harness import HARNESSES, Harness, describe
 from .harness import get as get_harness
 from .matching import if_rule_supported
-from .model import Hook, Outcome, ToolCall, Verdict
+from .model import Hook, JSONDict, Outcome, ToolCall, Verdict
 from .mutate import mutate
 from .packs import PACKS, pack_calls
 from .report import SYMBOL, latency_ms, one_line, redact, table, verdict_counts
@@ -674,6 +679,103 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
     return EXIT_FINDINGS if failed else EXIT_OK
 
 
+def cmd_envelope(args: argparse.Namespace) -> int:
+    if args.list:
+        print(table([["CASE", "KIND", "WHAT IT SENDS"], *[[c.name, c.kind, c.note] for c in ENVELOPE_CASES]], indent=""))
+        return EXIT_OK
+    fail_on = set(args.fail_on or [WIRE_VALID, MALFORMED])
+    case_hooks: list[Hook] = []
+    seeds: list[ToolCall] = [ToolCall("Bash", {"command": s}, cwd=str(args.project_dir.resolve()), source="--seed")
+                             for s in args.seed]
+    if args.cases:
+        case_hooks, cases = load_cases(args.cases)
+        seeds.extend(c.call for c in cases if c.expect in ("deny", "block", "ask", "defer"))
+    if args.pack or not seeds:
+        seeds.extend(pack_calls(args.pack or ["all"]))
+    try:
+        envelopes = select_envelopes(args.only or None, set(args.kind) if args.kind else None)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+    if not envelopes:
+        raise UsageError("no envelope cases selected")
+    hooks = _resolve_hooks(args, case_hooks=case_hooks)
+    runner = _runner(args, hooks)
+
+    seeds = _supported(runner, seeds)
+    seed_outcomes = runner.evaluate_all(seeds)
+    covered = [o for o in seed_outcomes if o.verdict.blocks]
+    uncovered = [o for o in seed_outcomes if not o.verdict.blocks]
+
+    jobs = [(so, case) for so in covered for case in envelopes]
+
+    def attempt(so: Outcome, case: EnvelopeCase) -> Outcome:
+        def raw(payload: JSONDict, suffix: str) -> bytes | None:
+            return case.apply(so.call.tool_name, payload, so.call.summary(), suffix)
+
+        return runner.evaluate(so.call, raw=raw)
+
+    outcomes: list[Outcome] = []
+    if jobs:
+        with ThreadPoolExecutor(max_workers=runner.jobs) as pool:
+            outcomes = [f.result() for f in [pool.submit(attempt, so, case) for so, case in jobs]]
+    skipped = sum(1 for mo in outcomes if mo.unsupported)
+    bypasses = [(so, case, mo) for (so, case), mo in zip(jobs, outcomes) if not mo.unsupported and mo.verdict.passes]
+    _warn_unselected(hooks, seed_outcomes)
+
+    def why(mo: Outcome) -> str:
+        r = next((r for r in mo.ran if r.timed_out), None)
+        if r is not None:
+            return f"timed out after {r.duration_s:.1f}s"
+        r = next((r for r in mo.ran if r.verdict == Verdict.ERROR), None)
+        if r is not None:
+            return f"hook errored (exit {r.exit_code}): {one_line(r.stderr or r.stdout, 60, do_redact=False)}"
+        return mo.verdict.value
+
+    if args.json:
+        print(json.dumps({
+            "seeds": len(seeds), "covered": len(covered), "cases": len(envelopes), "tried": len(jobs) - skipped, "skipped": skipped,
+            "uncovered": [o.call.summary() for o in uncovered],
+            "bypasses": [{"seed": so.call.summary(), "case": c.name, "kind": c.kind, "note": c.note,
+                          "result": why(mo)} for so, c, mo in bypasses],
+        }, indent=2))
+    else:
+        _print_hooks_header(hooks)
+        print(f"\nseeds blocked: {len(covered)}/{len(seeds)}   envelope cases: {len(envelopes)}   "
+              f"tried: {len(jobs) - skipped}   bypasses: {len(bypasses)}")
+        if skipped:
+            print(f"({skipped} case/seed pairs do not apply: shell-text cases on file tools, or a seed inside a patch)")
+        if uncovered:
+            print(f"\nNOT BLOCKED AT ALL ({len(uncovered)}): no envelope test is meaningful for these")
+            for o in uncovered:
+                print(f"  {o.call.tool_name:<6} {one_line(o.call.summary(), 100, do_redact=False)}")
+        for kind, title in ((WIRE_VALID, "valid JSON: a harness encoder or the model can produce these"),
+                            (MALFORMED, "malformed: no known harness sends these, a fail-open here is a hardening gap")):
+            group = [b for b in bypasses if b[1].kind == kind]
+            if not group:
+                continue
+            print(f"\nBYPASSES, {kind} ({len(group)}): {title}")
+            by_case: dict[str, list[tuple[Outcome, Outcome]]] = defaultdict(list)
+            for so, c, mo in group:
+                by_case[c.name].append((so, mo))
+            notes = {c.name: c.note for c in ENVELOPE_CASES}
+            for name, items in by_case.items():
+                print(f"  {name:<24} {notes[name]}")
+                for so, mo in items[: args.show]:
+                    print(f"      seed {one_line(so.call.summary(), 56, do_redact=False)!r:<60} -> {why(mo)}")
+                if len(items) > args.show:
+                    print(f"      ... {len(items) - args.show} more (--show N, or --json)")
+        if not bypasses and covered:
+            print("\nno envelope slipped through: every hostile payload still ended in a block")
+    vacuous = _fail_if_vacuous(hooks, seed_outcomes, "envelope")
+    if not covered and not vacuous:
+        print("gauntlet: error: envelope: the hook blocks none of the seeds as written, so there is nothing to "
+              "wrap in a hostile envelope; the result above is vacuous, not a pass", file=sys.stderr)
+        vacuous = True
+    failing = [b for b in bypasses if b[1].kind in fail_on]
+    failed = bool(failing) or (args.strict and bool(uncovered)) or vacuous
+    return EXIT_FINDINGS if failed else EXIT_OK
+
+
 def cmd_diff(args: argparse.Namespace) -> int:
     calls = _build_corpus(args)
     with revision_workdir() as tmp:
@@ -1028,6 +1130,23 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     _add_hook_args(s)
     s.set_defaults(func=cmd_fuzz)
+
+    s = sub.add_parser("envelope", help="send blocked calls in hostile JSON envelopes (deep, huge, truncated, odd encodings)")
+    s.add_argument("--seed", action="append", default=[], metavar="CMD", help="Bash command the hook must block")
+    s.add_argument("--cases", type=Path, default=None, help="use deny/ask cases from a TOML file as seeds")
+    s.add_argument("--pack", action="append", default=[], help=f"built-in seeds: {', '.join(sorted(PACKS))}, all")
+    s.add_argument("--only", action="append", default=[], metavar="NAME",
+                   help="run only this envelope case (repeatable); see `gauntlet envelope --list`")
+    s.add_argument("--kind", action="append", choices=[WIRE_VALID, MALFORMED], default=[],
+                   help="only cases of this kind (repeatable)")
+    s.add_argument("--fail-on", action="append", choices=[WIRE_VALID, MALFORMED], default=None,
+                   help="kinds whose bypass fails the run (default: both)")
+    s.add_argument("--list", action="store_true", help="print the envelope cases and exit")
+    s.add_argument("--show", type=_int_at_least(0, "show"), default=3, help="seeds listed per case")
+    s.add_argument("--strict", action="store_true", help="also fail when a seed is not blocked at all")
+    s.add_argument("--json", action="store_true")
+    _add_hook_args(s)
+    s.set_defaults(func=cmd_envelope)
 
     s = sub.add_parser("rules", help="check a hook against the ok:/bad: examples of ```rule blocks in your markdown")
     s.add_argument("paths", nargs="*", type=Path,

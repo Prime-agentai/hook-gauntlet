@@ -128,8 +128,12 @@ def run_hook(
     env: Mapping[str, str] | None = None,
     timeout: float | None = None,
     harness: Harness | None = None,
+    raw_stdin: bytes | None = None,
 ) -> HookResult:
-    """Run one command hook exactly the way the harness (default: Claude Code) would and interpret the answer."""
+    """Run one command hook exactly the way the harness (default: Claude Code) would and interpret the answer.
+
+    ``raw_stdin`` replaces the JSON the hook reads with exact bytes (hostile-envelope cases).
+    """
     run_env = dict(os.environ if env is None else env)
     for name in (harness.env if harness is not None else {"CLAUDE_PROJECT_DIR": "project_dir"}):
         run_env.setdefault(name, project_dir)
@@ -155,9 +159,9 @@ def run_hook(
     try:
         proc = subprocess.run(
             argv,
-            input=stdin,
+            input=stdin if raw_stdin is None else raw_stdin,
             capture_output=True,
-            text=True,
+            text=raw_stdin is None,
             shell=shell,
             executable=executable,
             cwd=project_dir,
@@ -165,7 +169,7 @@ def run_hook(
             timeout=limit,
             check=False,
         )
-        code, out, err = proc.returncode, proc.stdout, proc.stderr
+        code, out, err = proc.returncode, _text(proc.stdout), _text(proc.stderr)
     except subprocess.TimeoutExpired as exc:
         timed_out = True
         code = None

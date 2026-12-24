@@ -157,6 +157,7 @@ def strip_heredocs(cmd: str, depth: int) -> str:
 
 
 def check_command(cmd: str, depth: int = 0) -> None:
+    cmd = cmd.replace("\x00", "")  # bash ignores NUL bytes in a script, so `\0rm -rf /` is `rm -rf /`
     cmd = strip_heredocs(cmd, depth)
     variables: dict[str, str] = {}
     commands = split_commands(cmd)
@@ -173,31 +174,62 @@ def check_command(cmd: str, depth: int = 0) -> None:
 PATCH_PATHS = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$", re.M)
 GEMINI_TOOLS = {"run_shell_command": "Bash", "write_file": "Write", "replace": "Edit", "read_file": "Read"}
 
-payload = json.load(sys.stdin)
-if payload.get("event") == "pre_bash":  # Freehand: {"event", "session", "cwd", "command"}
-    HARNESS, tool, ti = "freehand", "Bash", {"command": payload.get("command", "")}
-else:
-    tool = payload.get("tool_name")
-    ti = payload.get("tool_input") or {}
-    if payload.get("hook_event_name") == "BeforeTool":
-        HARNESS = "gemini"
-        tool = GEMINI_TOOLS.get(tool, tool)
-        if isinstance(tool, str) and tool.startswith("mcp_prod_"):
-            tool = "mcp__prod__" + tool[len("mcp_prod_"):]
-    elif "turn_id" in payload:
-        HARNESS = "codex"
+def reject_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")  # which one a harness meant is unknowable: do not guess
+    return dict(pairs)
 
-if tool == "Bash":
-    check_command(ti.get("command", ""))
-elif isinstance(tool, str) and tool.startswith("mcp__prod__"):
-    deny("production MCP server")
-elif tool in ("Read", "Write", "Edit", "MultiEdit", "apply_patch"):
-    if tool == "apply_patch":  # Codex: the paths are inside the patch text
-        paths = [a or b for a, b in PATCH_PATHS.findall(str(ti.get("command", "")))]
+
+def reject_constant(name: str) -> object:
+    raise ValueError(name)  # NaN / Infinity are not JSON
+
+
+def read_payload() -> dict[str, object]:
+    """Strict parse. Anything unreadable is a block: a guard that cannot read the call cannot say it is safe
+    (found by `gauntlet envelope`: deep nesting, a huge integer, a BOM, duplicate keys all made the old
+    unguarded `json.load` crash with exit 1, which a harness treats as allow)."""
+    raw = sys.stdin.buffer.read().decode("utf-8-sig")
+    data = json.loads(raw, object_pairs_hook=reject_duplicates, parse_constant=reject_constant)
+    if not isinstance(data, dict):
+        raise ValueError("payload is not an object")
+    return data
+
+
+def main() -> None:
+    global HARNESS
+    payload = read_payload()
+    if payload.get("event") == "pre_bash":  # Freehand: {"event", "session", "cwd", "command"}
+        HARNESS, tool, ti = "freehand", "Bash", {"command": payload.get("command", "")}
     else:
-        paths = [ti.get("file_path", "")]
-    for path in paths:
-        name = os.path.basename(os.path.normpath(path.strip()))
-        if SECRET_NAMES.match(name) and name not in SECRET_ALLOW:
-            deny("secret file")
+        tool = payload.get("tool_name")
+        ti = payload.get("tool_input") or {}
+        if payload.get("hook_event_name") == "BeforeTool":
+            HARNESS = "gemini"
+            tool = GEMINI_TOOLS.get(tool, tool)
+            if isinstance(tool, str) and tool.startswith("mcp_prod_"):
+                tool = "mcp__prod__" + tool[len("mcp_prod_"):]
+        elif "turn_id" in payload:
+            HARNESS = "codex"
+
+    if tool == "Bash":
+        check_command(ti.get("command", ""))
+    elif isinstance(tool, str) and tool.startswith("mcp__prod__"):
+        deny("production MCP server")
+    elif tool in ("Read", "Write", "Edit", "MultiEdit", "apply_patch"):
+        if tool == "apply_patch":  # Codex: the paths are inside the patch text
+            paths = [a or b for a, b in PATCH_PATHS.findall(str(ti.get("command", "")))]
+        else:
+            paths = [ti.get("file_path", "")]
+        for path in paths:
+            name = os.path.basename(os.path.normpath(path.strip()))
+            if SECRET_NAMES.match(name) and name not in SECRET_ALLOW:
+                deny("secret file")
+
+
+try:
+    main()
+except Exception as exc:  # RecursionError, ValueError, a field of the wrong type: fail closed
+    print(f"Blocked by hardened_guard: cannot read this tool call safely ({type(exc).__name__})", file=sys.stderr)
+    sys.exit(2)
 sys.exit(0)

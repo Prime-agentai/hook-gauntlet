@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0 (2026-12-24)
+
+`gauntlet envelope`: the payload around the command, not the command.
+
+- New subcommand. Every seed the hook blocks is re-sent in 21 hostile JSON envelopes (extra fields nested 400 and 200,000 deep, a 6,000-digit integer, 200 KB of padding in a field or in front of the command, every character `\uXXXX`-escaped, a NUL before the command, a lone-surrogate escape, odd whitespace, reversed key order; and malformed ones: duplicate keys, `command` as a list or object, `tool_input` as a string, NaN, BOM, invalid UTF-8, truncation, trailing garbage, the bare command). A crash, a timeout or a wrong read is a bypass because a harness does not block on a hook error. Cases are tagged `wire-valid` or `malformed`; `--fail-on`, `--kind`, `--only`, `--list`, `--json`, all four `--protocol` settings. Shell-text cases are skipped for file tools, and for seeds that sit inside a Codex patch, with a count printed.
+- Idea from Samuel Colvin's json-cases corpus (MIT); first found as a hole in our own agent-approval-gate 0.11.0 (see `docs/real-world.md` section 5: 18 bypasses at 0.11.0, 6 at 0.11.1, the remaining ones reported there and not yet fixed).
+- `examples/hooks/hardened_guard.py` fails closed: strict parse (BOM tolerated, duplicate keys and NaN rejected), NULs stripped, anything it cannot read is a block. Before: 11 of the 21 envelopes got through (171 of 328 tries; ten crashed it, which a harness reads as allow, and a NUL-prefixed `rm -rf /` was not recognised). Now 0 under every protocol, and `scripts/check.sh` runs that.
+- A hook that blocks none of the seeds, or errors on all of them, makes `envelope` exit 1 as vacuous, like `fuzz`.
+- `run_hook` takes `raw_stdin` (exact bytes); `Runner.evaluate` takes `raw`. 15 new tests (`tests/test_envelope.py`).
+
 ## 0.4.2 (2026-12-15)
 
 One more bypass class, taken from a builder we follow. Ratchet 0.3.0 (itsthecsguy/ratchet, CHANGELOG "A `when: write` or `when: read` rule follows a `cd`") fixed path rules that read the operand and not the directory it resolves to: with `deny: migrations/**`, `cd migrations && rm 001.sql` was not a write to `migrations/001.sql`.

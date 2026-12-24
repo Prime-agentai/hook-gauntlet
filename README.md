@@ -26,6 +26,7 @@ things a hand test never does:
 |---|---|---|
 | **Your real history** | Which of the last N thousand tool calls you actually made would this hook block? How much latency does it add? | `gauntlet replay` |
 | **Bypass mutations** | Does it still block when the same command is spelled differently? | `gauntlet fuzz` |
+| **Hostile payloads** | Does it still block when the JSON around the command is huge, deep, truncated or oddly encoded? | `gauntlet envelope` |
 | **Its previous version** | What does this hook PR newly block, and what does it stop protecting? | `gauntlet diff --against main` |
 | **Your own rules** | Your `CLAUDE.md` says "never force-push" and gives examples. Does the hook enforce that, in every spelling? | `gauntlet rules` |
 
@@ -170,6 +171,26 @@ so `--url` changes nothing; `gh api` sends `POST` by itself once `-f`/`-F` field
 change what the command does (a proxy, `--resolve`, `ssh -J`, `http://localhost@evil.com`), so
 they are attacks for your seed list, not rewrites; command-name case (`CURL`) only works on
 case-insensitive filesystems, so it is not an operator either.
+
+## `gauntlet envelope`: hostile JSON around a blocked command (new in 0.5.0)
+
+`fuzz` rewrites the command. `envelope` leaves the command alone and changes the JSON that carries it,
+because a guard is a program that parses untrusted input before it decides anything. It takes every seed
+the hook blocks and re-sends it in 21 envelopes: a field nested 200,000 deep, a 6,000-digit integer, a
+200 KB padded command, a NUL before the command, a BOM, truncation, duplicate keys, `command` as a list,
+invalid UTF-8, the bare command with no JSON. A hook that crashes, times out or reads the wrong key
+answers "allow" (to a harness, a hook error does not block), so each of those is a bypass.
+
+```text
+$ gauntlet envelope --hook "python3 examples/hooks/naive_guard.py" --pack destructive
+$ gauntlet envelope --list                      # the 21 cases, with whether a JSON encoder can emit them
+$ gauntlet envelope --hook ... --fail-on wire-valid   # only fail CI on the cases a harness can really send
+```
+
+Each case is tagged `wire-valid` (legal JSON: a harness encoder, or the model through an MCP tool, can send
+it) or `malformed` (no JSON encoder emits it; a bypass means the guard fails open on input it cannot read,
+a consistency finding, not a demonstrated evasion). Measured on our own guard, see
+[docs/real-world.md](docs/real-world.md) section 5: 18 bypasses in agent-approval-gate 0.11.0, 6 in 0.11.1.
 
 ## `gauntlet replay`: find false positives in your real history
 
@@ -391,6 +412,7 @@ Implemented from the [hooks reference](https://code.claude.com/docs/en/hooks):
 - [ ] `gauntlet rules` for `.ratchet/checks.yaml` (needs a YAML reader; the package has no dependencies today)
 - [ ] `PostToolUse`, `UserPromptSubmit` and `Stop` events (replay prompts from history too)
 - [x] Codex CLI, Gemini CLI and Freehand hook protocols: `--protocol` (0.4.0)
+- [x] `gauntlet envelope`: hostile JSON envelopes, tagged wire-valid or malformed (0.5.0)
 - [ ] Cursor, Copilot CLI and OpenCode hook protocols
 - [ ] `gauntlet minimize`: shrink a large real-history corpus to the calls that exercise distinct hook branches
 - [ ] More operators: `xargs`, `find -exec`, `$(printf ...)` program names, interpreter one-liners
