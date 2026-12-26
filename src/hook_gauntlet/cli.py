@@ -33,6 +33,8 @@ from .matching import if_rule_supported
 from .model import Hook, JSONDict, Outcome, ToolCall, Verdict
 from .mutate import mutate
 from .packs import PACKS, pack_calls
+from .rewrite import SHAPES, Comparison, bash_path
+from .rewrite import compare as compare_rewrite
 from .report import SYMBOL, latency_ms, one_line, redact, table, verdict_counts
 from .rules import Rule, UnreadableFileError, example_call, load_rules
 from .transcripts import DEFAULT_ROOT, CorpusFilter, find_transcripts, load_corpus
@@ -776,6 +778,110 @@ def cmd_envelope(args: argparse.Namespace) -> int:
     return EXIT_FINDINGS if failed else EXIT_OK
 
 
+def cmd_rewrite(args: argparse.Namespace) -> int:
+    if args.list:
+        print(table([["SHAPE", "COMMAND"], *[[n, c.replace("\n", "\\n")] for n, c in SHAPES]], indent=""))
+        return EXIT_OK
+    if bash_path() is None:
+        raise UsageError("`gauntlet rewrite` runs commands with bash and none was found on PATH")
+    commands: list[tuple[str, str]] = [(f"--cmd {i}", c) for i, c in enumerate(args.cmd, 1)]
+    if args.file:
+        try:
+            lines = args.file.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            raise UsageError(f"{args.file}: cannot read ({exc.strerror or exc})") from exc
+        except UnicodeDecodeError as exc:
+            raise UsageError(f"{args.file}: not valid UTF-8 text") from exc
+        commands.extend((f"{args.file.name}:{n}", ln) for n, ln in enumerate(lines, 1)
+                        if ln.strip() and not ln.lstrip().startswith("#"))
+    if args.shapes or not commands:
+        commands.extend(SHAPES)
+    hooks = _resolve_hooks(args)
+    runner = _runner(args, hooks)
+    calls = [ToolCall("Bash", {"command": c}, cwd=str(args.project_dir.resolve()), source=name) for name, c in commands]
+    outcomes = runner.evaluate_all(calls)
+
+    blocked: list[str] = []
+    untouched = 0
+    conflicts: list[tuple[str, str, list[str]]] = []
+    todo: list[tuple[str, str, str]] = []
+    for (name, cmd), o in zip(commands, outcomes, strict=True):
+        if o.unsupported:
+            continue
+        if o.verdict.blocks:
+            blocked.append(name)
+            continue
+        wrote = []
+        for r in o.ran:
+            new = (r.updated_input or {}).get("command")
+            if isinstance(new, str) and new != cmd and new not in wrote:
+                wrote.append(new)
+        if not wrote:
+            untouched += 1
+        elif len(wrote) > 1:
+            conflicts.append((name, cmd, wrote))
+        else:
+            todo.append((name, cmd, wrote[0]))
+
+    def one(item: tuple[str, str, str]) -> Comparison:
+        return compare_rewrite(item[0], item[1], item[2], timeout=args.run_timeout, check_stderr=args.stderr)
+
+    results: list[Comparison] = []
+    if todo:
+        with ThreadPoolExecutor(max_workers=runner.jobs) as pool:
+            results = [f.result() for f in [pool.submit(one, t) for t in todo]]
+    diffs = [r.difference for r in results if r.difference is not None]
+    unstable = [t[0] for t, r in zip(todo, results, strict=True) if r.vacuous]
+    noisy = {t[0]: list(r.ignored) for t, r in zip(todo, results, strict=True) if r.ignored and not r.vacuous}
+    same = sum(1 for r in results if r.difference is None and not r.vacuous)
+    _warn_unselected(hooks, outcomes)
+
+    if args.json:
+        print(json.dumps({
+            "commands": len(commands), "rewritten": len(todo) + len(conflicts), "unchanged_by_hook": untouched,
+            "blocked_as_written": blocked, "equivalent": same, "unstable": unstable, "partly_unstable": noisy,
+            "conflicting_rewrites": [{"name": n, "command": c, "rewrites": w} for n, c, w in conflicts],
+            "differences": [{"name": d.name, "original": d.original, "rewritten": d.rewritten, "fields": d.fields,
+                             "detail": {k: list(v) for k, v in d.detail.items()}} for d in diffs],
+        }, indent=2))
+    else:
+        _print_hooks_header(hooks)
+        print(f"\ncommands: {len(commands)}   rewritten by the hook: {len(todo) + len(conflicts)}   left alone: {untouched}"
+              f"   blocked as written (not run): {len(blocked)}")
+        print(f"rewrites compared: {len(todo)}   same: {same}   different: {len(diffs)}   unstable original: {len(unstable)}")
+        if noisy:
+            print("note: the original varies between two runs, so these fields were not compared: "
+                  + "; ".join(f"{n} ({', '.join(f)})" for n, f in list(noisy.items())[:6]))
+        if conflicts:
+            print(f"\nCONFLICTING REWRITES ({len(conflicts)}): two hooks gave different commands; the harness keeps one of them")
+            for name, cmd, wrote in conflicts[: args.show]:
+                print(f"  {name}: {one_line(cmd, 70, do_redact=False)!r}")
+                for w in wrote:
+                    print(f"      -> {one_line(w, 90, do_redact=False)!r}")
+        if diffs:
+            print(f"\nDIFFERENT ({len(diffs)}): the rewritten command does not do what the original did")
+            for d in diffs[: args.show]:
+                print(f"  {d.name:<22} [{', '.join(d.fields)}]")
+                print(f"      original  {one_line(d.original, 90, do_redact=False)!r}")
+                print(f"      rewritten {one_line(d.rewritten, 90, do_redact=False)!r}")
+                for k, (a, b) in d.detail.items():
+                    print(f"      {k}: {one_line(a, 50, do_redact=False)!r} -> {one_line(b, 50, do_redact=False)!r}")
+            if len(diffs) > args.show:
+                print(f"  ... {len(diffs) - args.show} more (--show N, or --json)")
+        elif same and not conflicts:
+            print("\nevery comparable rewrite behaved like its original (exit status, stdout and files)")
+        if unstable:
+            print(f"\nNOT COMPARED ({len(unstable)}): the original differs from itself in every field: "
+                  + ", ".join(unstable[:6]))
+    vacuous = _fail_if_vacuous(hooks, outcomes, "rewrite")
+    if not vacuous and not todo and not conflicts:
+        print("gauntlet: error: rewrite: the hook rewrote none of the commands, so there was nothing to compare; "
+              "the result above is vacuous, not a pass (does the hook answer with updatedInput, and for Bash?)",
+              file=sys.stderr)
+        vacuous = True
+    return EXIT_FINDINGS if (diffs or conflicts or vacuous) else EXIT_OK
+
+
 def cmd_diff(args: argparse.Namespace) -> int:
     calls = _build_corpus(args)
     with revision_workdir() as tmp:
@@ -1130,6 +1236,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     _add_hook_args(s)
     s.set_defaults(func=cmd_fuzz)
+
+    s = sub.add_parser("rewrite", help="check that a hook which rewrites commands (updatedInput) leaves them doing the same thing")
+    s.add_argument("--cmd", action="append", default=[], metavar="CMD", help="Bash command to try (repeatable)")
+    s.add_argument("--file", type=Path, default=None, help="one Bash command per line (blank lines and # ignored)")
+    s.add_argument("--shapes", action="store_true",
+                   help="also include the built-in shell shapes (default when no --cmd/--file; see --list)")
+    s.add_argument("--list", action="store_true", help="print the built-in shell shapes and exit")
+    s.add_argument("--stderr", action="store_true", help="also compare stderr (off by default: wrappers add notes)")
+    s.add_argument("--run-timeout", type=float, default=10.0, metavar="SEC", help="per command run (default 10s)")
+    s.add_argument("--show", type=_int_at_least(0, "show"), default=10, help="differences shown (default 10)")
+    s.add_argument("--json", action="store_true")
+    _add_hook_args(s)
+    s.set_defaults(func=cmd_rewrite)
 
     s = sub.add_parser("envelope", help="send blocked calls in hostile JSON envelopes (deep, huge, truncated, odd encodings)")
     s.add_argument("--seed", action="append", default=[], metavar="CMD", help="Bash command the hook must block")

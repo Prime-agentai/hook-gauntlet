@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0 (2026-12-26)
+
+`gauntlet rewrite`: a hook that rewrites the command must leave it doing the same thing.
+
+- New subcommand. For every Bash command the hook answers with `updatedInput`, run the original and the rewritten command with bash in fresh scratch directories (same fixture tree, replaced `HOME`, closed stdin) and compare exit status, stdout and the resulting file tree; `--stderr` adds stderr. The original runs twice and any field that varies between those runs is excluded and listed, so `$$`/`date` do not produce false differences. Commands the hook blocks as written are never run; two hooks that rewrite one command differently are a `conflicting rewrite`; a hook that rewrites nothing exits 1 as vacuous.
+- 52 built-in shell shapes (`--list`): plain, quoting, pipelines, redirects, `&&`/`||`/`;`, background, exit codes, env prefixes, `cd &&`, subshells, groups, `if`/`for`/`while`/`case`, `set -e`, substitutions, globs, here-documents, multi-line, command names inside quotes. `--cmd`, `--file`, `--shapes`, `--run-timeout`, `--show`, `--json`.
+- Shapes for two real bugs in rtk's Claude hook: `;;` rewritten to `; ;` (rtk-ai/rtk#3197) and command names rewritten inside quoted strings (#3262), both closed upstream. Tests reproduce each with a small stand-in hook. The rtk binary itself was not run (Rust, not installed here).
+- `examples/hooks/rewrite_naive.py` (`nice -n 0 <line>`: 12 of 52 shapes differ) and `rewrite_wrapped.py` (`nice -n 0 bash -c '<line>'`: 0 of 52); `scripts/check.sh` runs both.
+- 17 new tests (`tests/test_rewrite.py`).
+
 ## 0.5.0 (2026-12-24)
 
 `gauntlet envelope`: the payload around the command, not the command.

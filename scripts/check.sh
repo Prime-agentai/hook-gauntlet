@@ -21,6 +21,11 @@ echo "== dogfood: hardened guard fails closed on hostile JSON envelopes"
 for proto in claude codex gemini freehand; do
   "$PY" -m hook_gauntlet envelope --hook "$PY examples/hooks/hardened_guard.py" --pack all --protocol "$proto" > /dev/null
 done
+echo "== dogfood: rewrite finds the naive wrapper's breakage and none in the quoted one"
+if "$PY" -m hook_gauntlet rewrite --hook "$PY examples/hooks/rewrite_naive.py" > /dev/null; then
+  echo "rewrite_naive.py should differ from its original commands and did not"; exit 1
+fi
+"$PY" -m hook_gauntlet rewrite --hook "$PY examples/hooks/rewrite_wrapped.py" > /dev/null
 echo "== dogfood: hardened guard blocks under every harness protocol"
 for proto in claude codex gemini freehand; do
   out=$("$PY" -m hook_gauntlet fuzz --hook "$PY examples/hooks/hardened_guard.py" --pack all --protocol "$proto" 2>/dev/null)

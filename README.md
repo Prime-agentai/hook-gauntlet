@@ -27,6 +27,7 @@ things a hand test never does:
 | **Your real history** | Which of the last N thousand tool calls you actually made would this hook block? How much latency does it add? | `gauntlet replay` |
 | **Bypass mutations** | Does it still block when the same command is spelled differently? | `gauntlet fuzz` |
 | **Hostile payloads** | Does it still block when the JSON around the command is huge, deep, truncated or oddly encoded? | `gauntlet envelope` |
+| **Command rewrites** | The hook answers with `updatedInput` (wraps the command in a runner, a sandbox, a filter). Does the rewritten command still do what the original did? | `gauntlet rewrite` |
 | **Its previous version** | What does this hook PR newly block, and what does it stop protecting? | `gauntlet diff --against main` |
 | **Your own rules** | Your `CLAUDE.md` says "never force-push" and gives examples. Does the hook enforce that, in every spelling? | `gauntlet rules` |
 
@@ -191,6 +192,45 @@ Each case is tagged `wire-valid` (legal JSON: a harness encoder, or the model th
 it) or `malformed` (no JSON encoder emits it; a bypass means the guard fails open on input it cannot read,
 a consistency finding, not a demonstrated evasion). Measured on our own guard, see
 [docs/real-world.md](docs/real-world.md) section 5: 18 bypasses in agent-approval-gate 0.11.0, 6 in 0.11.1.
+
+## `gauntlet rewrite`: does a rewriting hook change what the command does? (new in 0.6.0)
+
+A hook can answer with `updatedInput`, and the harness then runs *that* command instead of the one the model
+typed. Hooks use it to put a wrapper in front (a remote build runner, a sandbox, a token-saving output filter).
+The usual bug is textual: `nice -n 0 <whole line>` wraps only the first word, so `FOO=1 make`, `cd sub && make`,
+`for ...`, `exit 3` and `( ... )` break. Real ones, from [rtk](https://github.com/rtk-ai/rtk)'s Claude hook
+(both fixed upstream): `;;` rewritten to `; ;` so every `case` statement was a syntax error
+([#3197](https://github.com/rtk-ai/rtk/issues/3197)), and a command name inside a quoted string rewritten
+as if it were a command ([#3262](https://github.com/rtk-ai/rtk/issues/3262)).
+
+`rewrite` runs each command, and the command your hook turned it into, in fresh scratch directories with the same
+small file tree and compares **exit status, stdout and the resulting files** (`--stderr` adds stderr). The built-in
+corpus is 52 shell shapes (`gauntlet rewrite --list`: pipes, redirects, here-documents, `cd &&`, subshells, loops,
+`case`, env prefixes, quotes holding command names, `exit N`); `--cmd` and `--file` add your own.
+
+```text
+$ gauntlet rewrite --hook "python3 examples/hooks/rewrite_naive.py"      # nice -n 0 <line>
+commands: 52   rewritten by the hook: 52   left alone: 0   blocked as written (not run): 0
+rewrites compared: 52   same: 40   different: 12   unstable original: 0
+
+DIFFERENT (12): the rewritten command does not do what the original did
+  env-prefix             [exit, stdout]
+      original  "FOO=bar sh -c 'echo $FOO'"
+      rewritten "nice -n 0 FOO=bar sh -c 'echo $FOO'"
+      exit: '0' -> '127'
+      stdout: 'bar\\n' -> ''
+$ gauntlet rewrite --hook "python3 examples/hooks/rewrite_wrapped.py"    # nice -n 0 bash -c '<line>'
+rewrites compared: 52   same: 52   different: 0
+```
+
+The original is run twice; a field that differs between those runs (`$$`, `date`, `$RANDOM`) is left out of the
+comparison and listed, so a correct rewrite is not flagged for noise. A command the hook blocks as written is
+never run. Two hooks that rewrite the same command differently are reported as a conflict. A hook that rewrites
+nothing is exit 1 (vacuous), like the other commands. Exit 1 on any difference makes it a CI gate.
+
+**This executes commands.** The scratch directory and `HOME` are replaced, but it is not a sandbox: an absolute
+path still reaches your real file system. The built-in corpus is benign and relative; review anything you add.
+Needs `bash` (Linux and macOS). It compares behaviour on these inputs, it does not prove a rewrite is correct.
 
 ## `gauntlet replay`: find false positives in your real history
 
@@ -413,6 +453,8 @@ Implemented from the [hooks reference](https://code.claude.com/docs/en/hooks):
 - [ ] `PostToolUse`, `UserPromptSubmit` and `Stop` events (replay prompts from history too)
 - [x] Codex CLI, Gemini CLI and Freehand hook protocols: `--protocol` (0.4.0)
 - [x] `gauntlet envelope`: hostile JSON envelopes, tagged wire-valid or malformed (0.5.0)
+- [x] `gauntlet rewrite`: differential check of `updatedInput` rewrites in scratch directories (0.6.0)
+- [ ] `gauntlet rewrite --replay`: take the Bash commands from your own history as the corpus (needs a safe-command filter)
 - [ ] Cursor, Copilot CLI and OpenCode hook protocols
 - [ ] `gauntlet minimize`: shrink a large real-history corpus to the calls that exercise distinct hook branches
 - [ ] More operators: `xargs`, `find -exec`, `$(printf ...)` program names, interpreter one-liners
