@@ -53,7 +53,8 @@ def test_a_difference_names_the_field_and_the_values(capsys: pytest.CaptureFixtu
     assert rc == 1
     (d,) = out["differences"]
     assert d["fields"] == ["exit", "stdout"]
-    assert d["detail"]["exit"] == ["0", "127"] and d["detail"]["stdout"][0] == "bee\n"
+    # `nice cd` is 127 on Linux (no such program) but macOS ships /usr/bin/cd, so the exit there is cat's, not 127
+    assert d["detail"]["exit"][0] == "0" and d["detail"]["exit"][1] != "0" and d["detail"]["stdout"] == ["bee\n", ""]
 
 
 def test_file_side_effects_are_compared(capsys: pytest.CaptureFixture[str], make_hook) -> None:  # type: ignore[no-untyped-def]
